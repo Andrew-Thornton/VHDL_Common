@@ -6,10 +6,11 @@ all modules should follow a coding style with elements such as
 _o for outputs
 _i for inputs
 p_ for process
-All proccesses should have a name
-All processes and instantiations should have a description above descibing what it is doing.
+All processes should have a name
+All processes and instantiations should have a description above describing what it is doing.
 All modules that are not packages must have a cocotb pytest marked prod.
-All testbenches should be run in .github/workdlows/run_testbenches.yml through pytest -n auto -m prod
+All testbenches should be run in .github/workflows/run_testbenches.yml through pytest -n auto -m prod
+All modules that are not packages must synthesise with GHDL; list each one in tb/synthesis_tb/synthesis_tb.py.
 
 # Simulator
 Use the latest NVC simulator and cocotb testbenches.

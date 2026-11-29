@@ -1,13 +1,17 @@
--- Author        : Andrew Thornton
--- Standard      : VDHL 2008
 -------------------------------------------------------------------------------
-
-library std;
-use std.textio.all;
+-- Author        : Andrew Thornton
+-- Standard      : VHDL 2008
+-------------------------------------------------------------------------------
+-- Description:
+-- Floating and fixed point helper functions.
+--   real_to_slv, slv_to_real : convert between real and a single precision
+--                              bit pattern, for testbenches and constants
+--                              (real is not synthesisable)
+--   gen_ufixed_one_lsb       : a ufixed(MSB downto LSB) holding one LSB
+-------------------------------------------------------------------------------
 
 library ieee;
 use ieee.std_logic_1164.all;
-use ieee.numeric_std.all;
 use ieee.float_pkg.all;
 use ieee.fixed_pkg.all;
 
