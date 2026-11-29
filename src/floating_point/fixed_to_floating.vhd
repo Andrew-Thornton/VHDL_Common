@@ -3,23 +3,34 @@
 -- Standard      : VHDL 2008
 -------------------------------------------------------------------------------
 -- Description
--- Converts an s_fixed into ieee floating point.
+-- Converts a signed fixed point number, sfixed(INT_BITS-1 downto -FRAC_BITS),
+-- into IEEE-754 single precision, rounded to nearest even.
+--
+-- Pipeline, three registers from a_i to c_o (unchanged from the previous
+-- version of this module)
+--   clock 1 : sign and magnitude
+--   clock 2 : position of the leading one
+--   clock 3 : normalise, round to nearest even, pack
+--
+-- An input of W = INT_BITS + FRAC_BITS bits has at most W significant bits.
+-- Up to 24 of them fit the single precision significand exactly; beyond that
+-- the remainder is rounded with a guard and a sticky bit.
+--
+-- Every result is a normal number or zero, which the generics are checked
+-- for at elaboration: the largest magnitude 2**(INT_BITS-1) needs
+-- INT_BITS <= 128, and the smallest 2**-FRAC_BITS needs FRAC_BITS <= 126.
+-- Zero converts to +0.
 -------------------------------------------------------------------------------
 
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
 use ieee.fixed_pkg.all;
-use ieee.fixed_float_types.all;
-
-library vhdl_common;
-use vhdl_common.common_float_tools_pkg.all;
-use vhdl_common.common_int_tools_pkg.all;
 
 entity fixed_to_floating is
   generic(
-    INT_BITS     : natural;
-    FRAC_BITS    : natural
+    INT_BITS  : natural;
+    FRAC_BITS : natural
   );
   port(
     clk_i  : in  std_logic;
@@ -31,110 +42,116 @@ end fixed_to_floating;
 
 architecture rtl of fixed_to_floating is
 
-  -- first clock cycle
-  signal res_sign       : std_logic := '0';
-  signal magnitude      : ufixed(INT_BITS downto -FRAC_BITS) := to_ufixed(0.0, INT_BITS, -FRAC_BITS);
+  constant W    : positive := INT_BITS + FRAC_BITS;
+  constant BIAS : natural  := 127;
 
-  --second clock cycle
-  signal res_sign_z     : std_logic := '0';
-  signal magnitude_z    : ufixed(INT_BITS downto -FRAC_BITS) := to_ufixed(0.0, INT_BITS, -FRAC_BITS);
-  signal left_most_one  : integer range INT_BITS-1 downto -FRAC_BITS := -FRAC_BITS;
+  -- normalised magnitude padded so a guard and a sticky bit always exist
+  constant EXT_W : positive := maximum(W, 26);
 
-  -- third clock cycle
-  constant MANT_HIGH   : integer := integer_max(INT_BITS, 0);
-  constant MANT_LOW    : integer := integer_min(-FRAC_BITS, -48);
-  signal res_mant      : ufixed(MANT_HIGH downto MANT_LOW)  := to_ufixed(0.0,MANT_HIGH,MANT_LOW);
-  signal res_exp_slv   : std_logic_vector( 7 downto 0) := (others => '0');
-  signal res_frac_slv  : std_logic_vector(22 downto 0) := (others => '0');
-  signal debug_res_exp : integer range -127 to 128 := 0;
-  signal res_exp       : integer range 0 to 255 := 0;
-  signal res_exp_uns   : unsigned(7 downto 0) := to_unsigned(127,8);
-  signal res_sign_zz   : std_logic := '0';
+  -- clock 1, sign and magnitude
+  signal s1_sign : std_logic := '0';
+  signal s1_mag  : unsigned(W-1 downto 0) := (others => '0');
+
+  -- clock 2, magnitude and the bit index of its leading one
+  signal s2_sign : std_logic := '0';
+  signal s2_mag  : unsigned(W-1 downto 0) := (others => '0');
+  signal s2_lz   : natural range 0 to W := W;
+
+  -- clock 3, packed result
+  signal result : std_logic_vector(31 downto 0) := (others => '0');
 
 begin
 
-  -- first clock cycle items convert to sign and magnitude
-  invert_negative_process : process(clk_i)
-    variable a_i_slv    : std_logic_vector(INT_BITS-1 + FRAC_BITS downto 0);
-    variable a_i_slv_se : std_logic_vector(INT_BITS + FRAC_BITS downto 0);
-    variable not_a_i_se : std_logic_vector(INT_BITS + FRAC_BITS downto 0);
-    constant LSB : ufixed(INT_BITS downto -FRAC_BITS) := gen_ufixed_one_lsb(INT_BITS,-FRAC_BITS);
+  assert W >= 1
+    report "fixed_to_floating: INT_BITS + FRAC_BITS must be at least 1" severity failure;
+  assert INT_BITS <= 128
+    report "fixed_to_floating: INT_BITS > 128 can overflow single precision" severity failure;
+  assert FRAC_BITS <= 126
+    report "fixed_to_floating: FRAC_BITS > 126 gives subnormal results" severity failure;
+
+  -- Clock 1. Splits the input into a sign and a W bit magnitude. The most
+  -- negative input, -2**(INT_BITS-1), has magnitude 2**(W-1), which still
+  -- fits in W unsigned bits.
+  p_magnitude : process(clk_i)
+    variable value : signed(W-1 downto 0);
   begin
     if rising_edge(clk_i) then
-      a_i_slv                                   := to_slv(a_i);
-      a_i_slv_se(INT_BITS+FRAC_BITS-1 downto 0) := a_i_slv;
-      a_i_slv_se(INT_BITS+FRAC_BITS)            := a_i_slv(INT_BITS+FRAC_BITS-1);
-      if a_i(INT_BITS-1) = '0' then
-        res_sign  <= '0';
-        magnitude <= to_ufixed(a_i_slv_se, magnitude'high, magnitude'low);
+      value   := signed(to_slv(a_i));
+      s1_sign <= value(W-1);
+      if value(W-1) = '1' then
+        s1_mag <= unsigned(not value) + 1;
       else
-        -- if negative we negate and add 1 to covert to positive with wrap
-        res_sign   <= '1';
-        not_a_i_se := not(a_i_slv_se);
-        magnitude <= resize(to_ufixed(not_a_i_se, magnitude'high, magnitude'low) + LSB, magnitude'high, magnitude'low, fixed_wrap, fixed_truncate);
+        s1_mag <= unsigned(value);
       end if;
+
       if srst_i = '1' then
-        res_sign  <= '0';
-        magnitude <= to_ufixed(0.0, INT_BITS, -FRAC_BITS);
+        s1_sign <= '0';
+        s1_mag  <= (others => '0');
       end if;
     end if;
-  end process;
+  end process p_magnitude;
 
-  --second clock cycle proc
-  left_most_one_and_zero_p : process(clk_i)
+  -- Clock 2. Counts the leading zeros of the magnitude. A count of W means
+  -- the input was zero.
+  p_leading_one : process(clk_i)
+    variable lz : natural range 0 to W;
   begin
     if rising_edge(clk_i) then
-      res_sign_z     <= res_sign;
-      left_most_one  <= -FRAC_BITS;
-      magnitude_z    <= magnitude;
-      for i in -FRAC_BITS to INT_BITS loop
-        if magnitude(i) = '1' then
-          left_most_one  <= i;
+      lz := W;
+      for i in 0 to W-1 loop
+        if s1_mag(i) = '1' then
+          lz := W-1 - i;
         end if;
       end loop;
-      if srst_i = '1' then 
-        res_sign_z    <= '0';
-        left_most_one <= -FRAC_BITS;
-        magnitude_z   <= to_ufixed(0.0, INT_BITS, -FRAC_BITS);
+      s2_lz   <= lz;
+      s2_mag  <= s1_mag;
+      s2_sign <= s1_sign;
+
+      if srst_i = '1' then
+        s2_lz   <= W;
+        s2_mag  <= (others => '0');
+        s2_sign <= '0';
       end if;
     end if;
-  end process;
+  end process p_leading_one;
 
-  -- third clock cycle
-  renorm_p : process(clk_i)
-    variable mag_se : ufixed(MANT_HIGH downto MANT_LOW);
+  -- Clock 3. Shifts the leading one to the top, takes 24 significand bits,
+  -- and rounds the rest to nearest even. Rounding up from all ones carries
+  -- into the next exponent with a zero fraction. The leading one at bit
+  -- W-1-lz is worth 2**(INT_BITS-1-lz), which sets the exponent.
+  p_round_pack : process(clk_i)
+    variable norm     : unsigned(EXT_W-1 downto 0);
+    variable sig      : unsigned(24 downto 0);
+    variable sticky   : std_logic;
+    variable exponent : integer range -256 to 511;
   begin
     if rising_edge(clk_i) then
-      -- if positive
-      res_sign_zz <= res_sign_z;
-      mag_se := (others => '0');
-      mag_se(magnitude_z'high downto magnitude_z'low) := magnitude_z;
-      if left_most_one >= 1 then
-        res_mant      <= shift_right(mag_se, left_most_one);
-        debug_res_exp <= left_most_one;
-        res_exp       <= left_most_one+ 127;
-        res_exp_uns   <= to_unsigned(left_most_one + 127,8);
-      else
-        res_mant      <= shift_left(mag_se, 0-left_most_one);
-        debug_res_exp <= left_most_one;
-        res_exp       <= left_most_one + 127;
-        res_exp_uns   <= to_unsigned(left_most_one + 127,8);
+      norm := shift_left(resize(s2_mag, EXT_W), EXT_W - W + s2_lz);
+
+      sticky := '0';
+      if norm(EXT_W-26 downto 0) /= 0 then
+        sticky := '1';
       end if;
+      sig := ('0' & norm(EXT_W-1 downto EXT_W-24))
+             + (norm(EXT_W-25) and (sticky or norm(EXT_W-24)));
+
+      exponent := INT_BITS - 1 - s2_lz + BIAS;
+      if sig(24) = '1' then
+        exponent := exponent + 1;
+      end if;
+
+      if s2_lz = W then
+        result <= (others => '0');
+      else
+        result <= s2_sign & std_logic_vector(to_unsigned(exponent, 8)) & std_logic_vector(sig(22 downto 0));
+      end if;
+
       if srst_i = '1' then
-        res_sign_zz   <= '0'; 
-        res_mant      <= to_ufixed(0.0,MANT_HIGH,MANT_LOW);
-        debug_res_exp <= 0;       
-        res_exp       <= 127;
-        res_exp_uns   <= to_unsigned(127,8);      
+        result <= (others => '0');
       end if;
     end if;
-  end process;
+  end process p_round_pack;
 
-  res_exp_slv  <= std_logic_vector(res_exp_uns);
-  res_frac_slv <= to_slv(res_mant(-1 downto -23));
-
-  c_o(31)           <= res_sign_zz;
-  c_o(30 downto 23) <= std_logic_vector(res_exp_uns);
-  c_o(22 downto  0) <= res_frac_slv;
+  c_o <= result;
 
 end rtl;
