@@ -6,10 +6,18 @@
 -- Description
 --   cocotb testbench for the fir filter entity.
 --
+--   Every test compares data_o bit-exactly with fir_model_exact, which forms
+--   the same sum in integers, shifts it right with floor and saturates it to
+--   OUTPUT_DATA_WIDTH bits.
 --
---   Strategy
---   --------
---   TBD
+--   Tests
+--     sine_wave_test        : a sine at 0.01 cycles per sample
+--     noise_test            : uniform noise, with the spectra saved to a plot
+--     model_comparison_test : noise kept inside the output range, plotted
+--                             against the ideal (unquantised) response
+--     saturation_test       : full scale inputs aligned with the coefficient
+--                             signs, driving data_o into both rails
+--     reset_test            : reset mid-stream clears the delay line
 """
  
 import math
@@ -28,7 +36,7 @@ from cocotb.triggers import RisingEdge, ClockCycles, Timer
 from cocotb.types import LogicArray
 from cocotb_tools.runner import get_runner
 
-from fir_filter_model import fir_model, max_output_magnitude
+from fir_filter_model import fir_model, fir_model_exact, max_output_magnitude
 
 CLOCK_PERIOD_NS = 10
 CLOCK_HOLD_NS = 1
@@ -44,7 +52,7 @@ NOISE_PLOT      = "noise_test_fft.png"
 MODEL_SAMPLES       = 16384
 MODEL_AMPLITUDE     = 16000         # requested peak input; reduced if the output could overflow
 MODEL_SEED          = 54321
-MODEL_MAX_ERROR_LSB = 2             # fail if |hardware - model| exceeds this anywhere
+MODEL_MAX_ERROR_LSB = 1             # plot limit; truncation error vs the ideal model is in (-1, 0]
 MODEL_ZOOM_SAMPLES  = 200           # samples shown in the time-domain overlay
 MODEL_CSV           = "model_comparison.csv"
 MODEL_PLOT          = "model_comparison.png"
@@ -119,13 +127,17 @@ async def sine_wave_test(dut):
     fnorm = 0.01
     cycles = 10000
  
-    dut._log.info("=== staring input driver of a sine wave ===")
+    dut._log.info("=== starting input driver of a sine wave ===")
+    monitor = cocotb.start_soon(output_monitor(dut, cycles))
     input_driver = cocotb.start_soon(sine_driver(dut, amplitude, fnorm, cycles))
- 
-    dut._log.info(f"=== awaiting  {cycles} cycles===")
- 
+
+    dut._log.info(f"=== awaiting {cycles} cycles ===")
+
     await input_driver
- 
+    output_samples = await monitor
+    input_samples = [int(round(amplitude * math.sin(2.0 * math.pi * fnorm * n))) for n in range(cycles)]
+    check_exact(dut, "sine wave", input_samples, output_samples)
+
     dut._log.info("=== test complete===")
  
  
@@ -253,11 +265,28 @@ async def noise_test(dut):
     plot_noise_spectra(input_samples, output_samples, plot_path)
     dut._log.info(f"=== saved FFT comparison plot to {plot_path} ===")
  
-    # Minimal sanity checks (no pass/fail criteria on the filter response yet)
-    assert len(output_samples) == NOISE_SAMPLES
     assert np.any(output_samples != 0), "Filter output is all zeros"
+    check_exact(dut, "noise", input_samples, output_samples)
 
     dut._log.info("=== test complete===")
+
+
+def check_exact(dut, name, input_samples, output_samples):
+    """Require data_o to match fir_model_exact for every input."""
+    expected = fir_model_exact(
+        input_samples,
+        read_coefficients(dut),
+        int(dut.SHIFT_RIGHT_BITS.value),
+        int(dut.OUTPUT_DATA_WIDTH.value),
+    )
+    got = np.asarray(output_samples, dtype=np.int64)
+    assert len(got) == len(expected), f"{name}: {len(expected)} inputs gave {len(got)} outputs"
+    mismatches = np.flatnonzero(got != expected)
+    for i in mismatches[:10]:
+        dut._log.error(f"{name}: sample {i}: hardware {got[i]}, expected {expected[i]}")
+    assert len(mismatches) == 0, f"{name}: {len(mismatches)} of {len(got)} outputs differ from the model"
+    dut._log.info(f"=== {name}: {len(got)} outputs bit-exact ===")
+    return expected
 
 
 def read_coefficients(dut):
@@ -409,7 +438,9 @@ async def model_comparison_test(dut):
     plot_model_comparison(hw_output, model_output, MODEL_MAX_ERROR_LSB, MODEL_ZOOM_SAMPLES, plot_path)
     dut._log.info(f"=== saved model comparison plot to {plot_path} ===")
 
-    failures = np.flatnonzero(abs_error > MODEL_MAX_ERROR_LSB)
+    check_exact(dut, "model comparison", input_samples, hw_output.astype(np.int64))
+
+    failures = np.flatnonzero((error > 0) | (error <= -MODEL_MAX_ERROR_LSB))
     if len(failures) > 0:
         for i in failures[:10]:
             dut._log.error(
@@ -417,11 +448,77 @@ async def model_comparison_test(dut):
                 f"error {error[i]:+.3f} LSB"
             )
     assert len(failures) == 0, (
-        f"{len(failures)} of {MODEL_SAMPLES} samples exceed the {MODEL_MAX_ERROR_LSB} LSB "
-        f"error limit (max |e| = {abs_error.max():.3f} LSB, first at sample {failures[0]})"
+        f"{len(failures)} of {MODEL_SAMPLES} samples are outside the truncation error range "
+        f"(-{MODEL_MAX_ERROR_LSB}, 0] LSB (max |e| = {abs_error.max():.3f} LSB, first at sample {failures[0]})"
     )
 
     dut._log.info("=== test complete===")
+
+
+@cocotb.test()
+async def saturation_test(dut):
+    """
+    Full scale inputs whose signs follow the coefficients, which gives the
+    largest possible output, then the same pattern negated, then full scale
+    noise. data_o must clamp at both rails instead of wrapping.
+    """
+    initialise(dut)
+    Clock(dut.clk_i, CLOCK_PERIOD_NS, unit="ns").start(start_high=False)
+    await assert_reset(dut)
+
+    coefficients = read_coefficients(dut)
+    input_width = int(dut.INPUT_DATA_WIDTH.value)
+    output_width = int(dut.OUTPUT_DATA_WIDTH.value)
+    high, low = 2 ** (input_width - 1) - 1, -(2 ** (input_width - 1))
+
+    # x[n-k] has the sign of c[k] when the pattern is the coefficients reversed
+    aligned = [high if c >= 0 else low for c in reversed(coefficients)]
+    opposed = [low if c >= 0 else high for c in reversed(coefficients)]
+    rng = np.random.default_rng(99)
+    noise = list(rng.integers(low, high, size=4096, endpoint=True))
+    samples = aligned * 8 + opposed * 8 + noise
+
+    monitor = cocotb.start_soon(output_monitor(dut, len(samples)))
+    await cocotb.start_soon(noise_driver(dut, samples))
+    output_samples = await monitor
+
+    expected = check_exact(dut, "saturation", samples, output_samples)
+    limit = 2 ** (output_width - 1)
+    assert expected.max() == limit - 1 and expected.min() == -limit, (
+        "stimulus did not drive the output into both rails"
+    )
+    dut._log.info(f"=== {np.sum(np.abs(expected) >= limit - 1)} outputs saturated ===")
+
+
+@cocotb.test()
+async def reset_test(dut):
+    """A reset mid-stream clears the delay line and vld_o."""
+    initialise(dut)
+    Clock(dut.clk_i, CLOCK_PERIOD_NS, unit="ns").start(start_high=False)
+    await assert_reset(dut)
+
+    rng = np.random.default_rng(7)
+    first = list(rng.integers(-16000, 16000, size=40, endpoint=True))
+    monitor = cocotb.start_soon(output_monitor(dut, len(first)))
+    await cocotb.start_soon(noise_driver(dut, first))
+    check_exact(dut, "before reset", first, await monitor)
+
+    # reset with the delay line full of the first stream
+    dut.vld_i.value = 1
+    dut.data_i.value = 12345
+    dut.srst_i.value = 1
+    await RisingEdge(dut.clk_i)
+    await RisingEdge(dut.clk_i)
+    await Timer(CLOCK_HOLD_NS, unit="ns")
+    assert dut.vld_o.value == 0, "vld_o high in reset"
+    dut.srst_i.value = 0
+    dut.vld_i.value = 0
+    await RisingEdge(dut.clk_i)
+
+    second = list(rng.integers(-16000, 16000, size=40, endpoint=True))
+    monitor = cocotb.start_soon(output_monitor(dut, len(second)))
+    await cocotb.start_soon(noise_driver(dut, second))
+    check_exact(dut, "after reset", second, await monitor)
 
 
 # ---------------------------------------------------------------------------
@@ -433,10 +530,25 @@ SRC_DIR   = TB_DIR.parents[1] / "src"  # tb/fir_filter_tb -> repo root
 BUILD_DIR = TB_DIR / "sim_build"
 
 
+# (INPUT_DATA_WIDTH, OUTPUT_DATA_WIDTH, SHIFT_RIGHT_BITS) run by the runner
+CONFIGS = [
+    (16, 16, 12),   # unity DC gain for the default FIR3 coefficients
+    (16, 10, 12),   # narrow output, saturates on most large inputs
+]
+
+
 @pytest.mark.prod
-def test_fir_filter_runner():
+@pytest.mark.parametrize("input_width, output_width, shift_right_bits", CONFIGS,
+                         ids=lambda c: str(c))
+def test_fir_filter_runner(input_width, output_width, shift_right_bits):
     """Build fir_filter with NVC and run the cocotb tests in this module."""
     runner = get_runner("nvc")
+    build_dir = BUILD_DIR / f"in{input_width}_out{output_width}_shift{shift_right_bits}"
+    parameters = {
+        "INPUT_DATA_WIDTH": input_width,
+        "OUTPUT_DATA_WIDTH": output_width,
+        "SHIFT_RIGHT_BITS": shift_right_bits,
+    }
 
     runner.build(
         sources=[
@@ -446,24 +558,21 @@ def test_fir_filter_runner():
         ],
         hdl_library="vhdl_common",
         build_args=["--std=2008"],
-        build_dir=BUILD_DIR,
+        build_dir=build_dir,
     )
 
     runner.build(
         sources=[SRC_DIR / "dsp" / "fir_filter.vhd"],
         hdl_toplevel="fir_filter",
         build_args=["--std=2008"],
-        build_dir=BUILD_DIR,
+        build_dir=build_dir,
+        parameters=parameters,
     )
 
     runner.test(
         hdl_toplevel="fir_filter",
         test_module="fir_filter_tb",
-        test_dir=TB_DIR,
-        parameters={
-            "INPUT_DATA_WIDTH": 16,
-            "OUTPUT_DATA_WIDTH": 16,
-            "SHIFT_RIGHT_BITS": 12,
-        },
+        test_dir=build_dir,
+        parameters=parameters,
         test_args=["--wave=wave.vcd", "--dump-arrays"],
     )

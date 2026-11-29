@@ -3,7 +3,21 @@
 -- Standard      : VHDL 2008
 -------------------------------------------------------------------------------
 -- Description:
--- Basic FIR filter
+-- Transposed form FIR filter, one output per valid input, one clock latency.
+--
+--   y[n] = sum_k COEFFICIENTS(k) * x[n-k]
+--
+-- Each valid input is multiplied by every coefficient at once, and the
+-- products are summed along a chain of registers, so COEFFICIENTS(0) applies
+-- to the newest sample. A coefficient of zero leaves only a register in its
+-- place: the multiply by a constant zero is removed by synthesis.
+--
+-- The accumulator is INPUT_DATA_WIDTH + COEFFICIENT_BITS + ceil(log2(TAPS))
+-- bits, which cannot overflow. The output is the accumulator shifted right by
+-- SHIFT_RIGHT_BITS (truncated, rounding towards minus infinity) and saturated
+-- to OUTPUT_DATA_WIDTH bits:
+--
+--   data_o = saturate(floor(y / 2**SHIFT_RIGHT_BITS), OUTPUT_DATA_WIDTH)
 -------------------------------------------------------------------------------
 
 library ieee;
@@ -36,63 +50,51 @@ end fir_filter;
 
 architecture rtl of fir_filter is
 
-  constant ACCUM_WIDTH : natural := INPUT_DATA_WIDTH+COEFFICIENT_BITS+ ceil_log2(TAPS);
-  signal accum_terms : array_signed_t(0 to TAPS-1)(ACCUM_WIDTH-1 downto 0) := (others => (others =>'0'));
-  signal dbg_mult_terms : array_signed_t(0 to TAPS-1)(INPUT_DATA_WIDTH+COEFFICIENT_BITS-1 downto 0) := (others => (others =>'0'));
-  signal dbg_coef: array_signed_t(0 to TAPS-1)(COEFFICIENT_BITS-1 downto 0) := (others => (others =>'0'));
+  constant ACCUM_WIDTH : positive := INPUT_DATA_WIDTH + COEFFICIENT_BITS + ceil_log2(TAPS);
+  signal accum_terms : array_signed_t(0 to TAPS-1)(ACCUM_WIDTH-1 downto 0) := (others => (others => '0'));
+  signal vld_z       : std_logic := '0';
 
-  signal vld_z : std_logic := '0';
+  -- arg clamped to the range of a width bit signed number
+  function saturate(arg : signed; width : positive) return signed is
+    constant MAX : signed(width-1 downto 0) := ('0', others => '1');
+    constant MIN : signed(width-1 downto 0) := ('1', others => '0');
+  begin
+    if arg > MAX then
+      return MAX;
+    elsif arg < MIN then
+      return MIN;
+    else
+      return resize(arg, width);
+    end if;
+  end function saturate;
 
 begin
 
-  -- The following is a transpose fir filter
-  -- it passes the input data to all the taps
-  -- then sums up a series of mult and add lines
-  -- multipliers are removed if 
+  -- Transposed FIR. On each valid input, tap k registers its product plus
+  -- the running sum from tap k+1, so accum_terms(0) holds the whole sum.
   p_transpose_fir : process(clk_i)
-    constant MULT_W : natural := INPUT_DATA_WIDTH+COEFFICIENT_BITS;
-    variable mult_terms : array_signed_t(0 to TAPS-1)(MULT_W-1 downto 0);
+    variable product : signed(INPUT_DATA_WIDTH+COEFFICIENT_BITS-1 downto 0);
   begin
     if rising_edge(clk_i) then
       vld_z <= vld_i;
       if vld_i = '1' then
         for tap in 0 to TAPS-1 loop
-          dbg_coef(tap) <= COEFFICIENTS(tap);
+          product := data_i * COEFFICIENTS(tap);
           if tap = TAPS-1 then
-            if COEFFICIENTS(tap) /= to_signed(0,COEFFICIENT_BITS) then
-              mult_terms(tap) := data_i * COEFFICIENTS(tap);
-              -- dbg_mult_terms(tap) <= data_i * COEFFICIENTS(tap);
-              dbg_mult_terms(tap) <= (others => '1');
-              accum_terms(tap) <= resize(mult_terms(tap), ACCUM_WIDTH);
-            else
-              -- mult by zero means no multiplier required and this term is zero
-              dbg_mult_terms(tap) <= (others => '1');
-              accum_terms(tap) <= (others => '0');
-            end if;
+            accum_terms(tap) <= resize(product, ACCUM_WIDTH);
           else
-            if COEFFICIENTS(tap) /= to_signed(0,COEFFICIENT_BITS) then
-              mult_terms(tap) := data_i * COEFFICIENTS(tap);
-              dbg_mult_terms(tap) <= data_i * COEFFICIENTS(tap);
-
-              -- dbg_mult_terms(tap) <= (others => '1');
-              accum_terms(tap) <= mult_terms(tap) + accum_terms(tap+1);
-            else
-              -- mult by zero means this term is just the previous term
-              mult_terms(tap) := (others => '0');
-              dbg_mult_terms(tap) <= (others => '0');
-              accum_terms(tap) <= accum_terms(tap+1);
-            end if;
+            accum_terms(tap) <= resize(product, ACCUM_WIDTH) + accum_terms(tap+1);
           end if;
         end loop;
       end if;
       if srst_i = '1' then
+        vld_z       <= '0';
         accum_terms <= (others => (others => '0'));
       end if;
     end if;
-  end process;
+  end process p_transpose_fir;
 
-  -- currently a truncation rounding method depending on the generics
-  data_o <= resize(shift_right(accum_terms(0),SHIFT_RIGHT_BITS),OUTPUT_DATA_WIDTH);
-  vld_o <= vld_z;
+  data_o <= saturate(shift_right(accum_terms(0), SHIFT_RIGHT_BITS), OUTPUT_DATA_WIDTH);
+  vld_o  <= vld_z;
 
 end rtl;
