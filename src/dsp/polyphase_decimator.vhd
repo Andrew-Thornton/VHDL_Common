@@ -15,24 +15,38 @@
 -- which is the full rate FIR output at input sample 2m+1. The first valid
 -- input after reset is sample 0 (even), so the output follows every odd input.
 --
--- Multiplier sharing
--- Inputs arrive at most once every CLOCKS_PER_INPUT clocks. Each input only
--- meets the taps of its own branch (at most BRANCH_TAPS = ceil(TAPS/2)), so
--- those products are spread over the clocks before the next input arrives
+-- Products
+-- The products of a pair are listed at elaboration, taking two savings from
+-- the coefficients:
+--   * a zero coefficient needs no product. A half-band filter is zero at
+--     every other tap, which leaves one branch with only its centre tap.
+--   * equal coefficients h[j] = h[TAPS-1-j] share one product of the summed
+--     samples, h[j]*(x_a + x_b), as in a linear phase filter.
+-- PRODUCTS is the number left. For the PG269 FIR1A half-band, 59 taps need
+-- 16 products: 15 symmetric pairs and the centre tap.
 --
---   MULTIPLIERS = ceil(BRANCH_TAPS / CLOCKS_PER_INPUT)
---   SLOTS       = ceil(BRANCH_TAPS / MULTIPLIERS)  (clocks used per input)
+-- Multiplier sharing
+-- Inputs arrive at most once every CLOCKS_PER_INPUT clocks, so a pair takes
+-- at least 2*CLOCKS_PER_INPUT clocks. Its products are spread over the clocks
+-- after its odd input
+--
+--   MULTIPLIERS = ceil(PRODUCTS / (2*CLOCKS_PER_INPUT))
+--   SLOTS       = ceil(PRODUCTS / MULTIPLIERS)    (clocks per pair, <= 2*CPI)
 --
 -- With an input every CLOCKS_PER_INPUT clocks an output is produced every
 -- 2*CLOCKS_PER_INPUT clocks.
 --
--- Pipeline, per input
---   clock 0          : vld_i, sample written into its branch delay line
---   clocks 1..SLOTS  : slot s operands selected (branch taps s*MULTIPLIERS+j)
+-- The next even input can arrive while a pair is still being read. It shifts
+-- the even delay line by one, so reads after it add one to their even index;
+-- the even line has one spare entry for this. The next odd input cannot
+-- arrive before the last slot.
+--
+-- Pipeline, per pair
+--   clock 0          : odd vld_i, sample written into its delay line
+--   clocks 1..SLOTS  : slot s operands selected, symmetric samples pre-added
 --   +1 clock         : MULTIPLIERS products registered
---   +1 clock         : products summed and accumulated into the branch sum
---   +1 clock         : (odd input only) branch sums added, vld_o asserted
--- so vld_o rises SLOTS+3 clocks after the odd input of each pair.
+--   +1 clock         : products summed and accumulated, output on the last
+-- so vld_o rises SLOTS+2 clocks after the odd input of each pair.
 --
 -- The output is truncated, as fir_filter:
 --   data_o = resize(shift_right(y, SHIFT_RIGHT_BITS), OUTPUT_DATA_WIDTH)
@@ -72,65 +86,87 @@ architecture rtl of polyphase_decimator is
   -- polyphase branch lengths, odd input samples meet the longer branch
   constant ODD_BRANCH_TAPS  : positive := (TAPS+1)/2;
   constant EVEN_BRANCH_TAPS : natural  := TAPS/2;
-  constant BRANCH_TAPS      : positive := ODD_BRANCH_TAPS;
 
-  -- multiplier sharing, PADDED_TAPS rounds the branches up to whole slots
-  constant MULTIPLIERS : positive := (BRANCH_TAPS + CLOCKS_PER_INPUT - 1) / CLOCKS_PER_INPUT;
-  constant SLOTS       : positive := (BRANCH_TAPS + MULTIPLIERS - 1) / MULTIPLIERS;
-  constant PADDED_TAPS : positive := SLOTS * MULTIPLIERS;
+  -- one product of the pair: coef * (sample of tap_a + sample of tap_b)
+  type product_t is record
+    coef   : signed(COEFFICIENT_BITS-1 downto 0);
+    tap_a  : natural;
+    tap_b  : natural;
+    paired : boolean;
+  end record product_t;
+  type product_array_t is array (natural range <>) of product_t;
 
-  constant MULT_W      : positive := INPUT_DATA_WIDTH + COEFFICIENT_BITS;
-  constant ACCUM_WIDTH : positive := MULT_W + ceil_log2(TAPS);
-
-  -- returns every second coefficient starting at first_tap, zero padded to
-  -- PADDED_TAPS so every multiplier has a coefficient in every slot
-  function polyphase_branch(first_tap : natural) return array_signed_t is
-    variable branch : array_signed_t(0 to PADDED_TAPS-1)(COEFFICIENT_BITS-1 downto 0) := (others => (others => '0'));
+  -- true when tap j shares the product of its mirror tap TAPS-1-j
+  function mirrored(j : natural) return boolean is
   begin
-    for k in 0 to PADDED_TAPS-1 loop
-      if first_tap + 2*k < TAPS then
-        branch(k) := COEFFICIENTS(first_tap + 2*k);
+    return TAPS-1-j /= j and COEFFICIENTS(TAPS-1-j) = COEFFICIENTS(j);
+  end function mirrored;
+
+  -- products per pair, skipping zero taps and counting a mirrored pair once
+  function count_products return natural is
+    variable count : natural := 0;
+  begin
+    for j in 0 to TAPS-1 loop
+      if COEFFICIENTS(j) /= 0 and not (mirrored(j) and TAPS-1-j < j) then
+        count := count + 1;
       end if;
     end loop;
-    return branch;
-  end function polyphase_branch;
+    return count;
+  end function count_products;
 
-  constant EVEN_BRANCH_COEF : array_signed_t(0 to PADDED_TAPS-1)(COEFFICIENT_BITS-1 downto 0) := polyphase_branch(1);
-  constant ODD_BRANCH_COEF  : array_signed_t(0 to PADDED_TAPS-1)(COEFFICIENT_BITS-1 downto 0) := polyphase_branch(0);
+  -- at least one product, so an all-zero filter still produces outputs
+  constant PRODUCTS    : positive := maximum(1, count_products);
+  constant MULTIPLIERS : positive := (PRODUCTS + 2*CLOCKS_PER_INPUT - 1) / (2*CLOCKS_PER_INPUT);
+  constant SLOTS       : positive := (PRODUCTS + MULTIPLIERS - 1) / MULTIPLIERS;
+  constant PADDED      : positive := SLOTS * MULTIPLIERS;
 
-  -- branch delay lines, newest sample at index 0
-  -- entries beyond the branch length are never written and stay zero
-  signal even_samples : array_signed_t(0 to PADDED_TAPS-1)(INPUT_DATA_WIDTH-1 downto 0) := (others => (others => '0'));
-  signal odd_samples  : array_signed_t(0 to PADDED_TAPS-1)(INPUT_DATA_WIDTH-1 downto 0) := (others => (others => '0'));
+  constant PRE_ADD_W   : positive := INPUT_DATA_WIDTH + 1;
+  constant MULT_W      : positive := PRE_ADD_W + COEFFICIENT_BITS;
+  constant ACCUM_WIDTH : positive := INPUT_DATA_WIDTH + COEFFICIENT_BITS + ceil_log2(TAPS);
+
+  -- the products of a pair in issue order, zero padded to whole slots
+  function schedule return product_array_t is
+    variable list  : product_array_t(0 to PADDED-1) :=
+      (others => (coef => (others => '0'), tap_a => 0, tap_b => 0, paired => false));
+    variable index : natural := 0;
+  begin
+    for j in 0 to TAPS-1 loop
+      if COEFFICIENTS(j) /= 0 and not (mirrored(j) and TAPS-1-j < j) then
+        list(index) := (coef => COEFFICIENTS(j), tap_a => j, tap_b => TAPS-1-j, paired => mirrored(j));
+        index := index + 1;
+      end if;
+    end loop;
+    return list;
+  end function schedule;
+
+  constant PRODUCT_LIST : product_array_t(0 to PADDED-1) := schedule;
+
+  -- branch delay lines, newest sample at index 0. The even line has a spare
+  -- entry for the shift of an even input arriving mid-pair.
+  signal even_samples : array_signed_t(0 to EVEN_BRANCH_TAPS)(INPUT_DATA_WIDTH-1 downto 0) := (others => (others => '0'));
+  signal odd_samples  : array_signed_t(0 to ODD_BRANCH_TAPS-1)(INPUT_DATA_WIDTH-1 downto 0) := (others => (others => '0'));
   signal in_phase     : std_logic := '0';
 
-  -- slot sequencer
+  -- slot sequencer, even_shift is set once the next even input has arrived
   signal seq_active : std_logic := '0';
   signal seq_slot   : natural range 0 to SLOTS-1 := 0;
-  signal seq_phase  : std_logic := '0';
+  signal even_shift : std_logic := '0';
 
   -- stage 1, selected operands
   signal sel_vld   : std_logic := '0';
   signal sel_first : std_logic := '0';
   signal sel_last  : std_logic := '0';
-  signal sel_phase : std_logic := '0';
   signal sel_coef  : array_signed_t(0 to MULTIPLIERS-1)(COEFFICIENT_BITS-1 downto 0) := (others => (others => '0'));
-  signal sel_data  : array_signed_t(0 to MULTIPLIERS-1)(INPUT_DATA_WIDTH-1 downto 0) := (others => (others => '0'));
+  signal sel_data  : array_signed_t(0 to MULTIPLIERS-1)(PRE_ADD_W-1 downto 0) := (others => (others => '0'));
 
   -- stage 2, products
   signal mult_vld   : std_logic := '0';
   signal mult_first : std_logic := '0';
   signal mult_last  : std_logic := '0';
-  signal mult_phase : std_logic := '0';
   signal mult_terms : array_signed_t(0 to MULTIPLIERS-1)(MULT_W-1 downto 0) := (others => (others => '0'));
 
-  -- stage 3, branch sums
-  signal accum    : signed(ACCUM_WIDTH-1 downto 0) := (others => '0');
-  signal even_sum : signed(ACCUM_WIDTH-1 downto 0) := (others => '0');
-  signal odd_sum  : signed(ACCUM_WIDTH-1 downto 0) := (others => '0');
-  signal sums_vld : std_logic := '0';
-
-  -- stage 4, output
+  -- stage 3, running sum and output
+  signal accum      : signed(ACCUM_WIDTH-1 downto 0) := (others => '0');
   signal result     : signed(ACCUM_WIDTH-1 downto 0) := (others => '0');
   signal result_vld : std_logic := '0';
 
@@ -144,7 +180,7 @@ begin
       if vld_i = '1' then
         if in_phase = '0' then
           even_samples(0) <= data_i;
-          for k in 1 to EVEN_BRANCH_TAPS-1 loop
+          for k in 1 to EVEN_BRANCH_TAPS loop
             even_samples(k) <= even_samples(k-1);
           end loop;
         else
@@ -163,17 +199,13 @@ begin
     end if;
   end process p_delay_lines;
 
-  -- Steps through the SLOTS multiplier slots for the branch of the latest
-  -- input, starting the clock after it arrives. A new input may arrive on
-  -- the last slot of the previous one, as it is written to the other branch
+  -- Steps through the SLOTS slots of a pair, starting with its odd input.
+  -- An even input during the pair sets even_shift. The next odd input may
+  -- arrive on the last slot, as the reads of that slot see the old samples.
   p_sequencer : process(clk_i)
   begin
     if rising_edge(clk_i) then
-      if vld_i = '1' then
-        seq_active <= '1';
-        seq_slot   <= 0;
-        seq_phase  <= in_phase;
-      elsif seq_active = '1' then
+      if seq_active = '1' then
         if seq_slot = SLOTS-1 then
           seq_active <= '0';
         else
@@ -181,27 +213,53 @@ begin
         end if;
       end if;
 
-      assert srst_i = '1' or vld_i /= '1' or seq_active = '0' or seq_slot = SLOTS-1
-        report "polyphase_decimator: vld_i arrived before the previous input was processed, " &
+      if vld_i = '1' then
+        if in_phase = '1' then
+          seq_active <= '1';
+          seq_slot   <= 0;
+          even_shift <= '0';
+        elsif seq_active = '1' then
+          even_shift <= '1';
+        end if;
+      end if;
+
+      assert srst_i = '1' or vld_i /= '1' or in_phase = '0' or seq_active = '0' or seq_slot = SLOTS-1
+        report "polyphase_decimator: vld_i arrived before the previous pair was processed, " &
                "inputs must be at least CLOCKS_PER_INPUT clocks apart"
         severity error;
 
       if srst_i = '1' then
         seq_active <= '0';
         seq_slot   <= 0;
-        seq_phase  <= '0';
+        even_shift <= '0';
       end if;
     end if;
   end process p_sequencer;
 
-  -- Selects the coefficient and sample for each multiplier in the current
-  -- slot, multiplier j handles branch tap seq_slot*MULTIPLIERS + j
+  -- Selects the coefficient and samples for each multiplier in the current
+  -- slot, multiplier j handles product seq_slot*MULTIPLIERS + j. The two
+  -- samples of a mirrored pair are added here, before the multiplier.
+  -- Looping over the slots keeps every tap index a constant, so each operand
+  -- is a SLOTS way multiplexer of fixed delay line taps.
   p_select : process(clk_i)
-    variable tap : natural range 0 to PADDED_TAPS-1;
+    constant ENTRY_NONE : product_t := (coef => (others => '0'), tap_a => 0, tap_b => 0, paired => false);
+    variable entry : product_t;
+    variable a, b  : signed(INPUT_DATA_WIDTH-1 downto 0);
+
+    -- the input sample tap j of the filter meets in the current pair
+    impure function tap_sample(j : natural) return signed is
+    begin
+      if j mod 2 = 0 then
+        return odd_samples(j / 2);
+      elsif even_shift = '1' then
+        return even_samples((j - 1) / 2 + 1);
+      else
+        return even_samples((j - 1) / 2);
+      end if;
+    end function tap_sample;
   begin
     if rising_edge(clk_i) then
-      sel_vld   <= seq_active;
-      sel_phase <= seq_phase;
+      sel_vld <= seq_active;
       if seq_slot = 0 then
         sel_first <= '1';
       else
@@ -213,14 +271,20 @@ begin
         sel_last <= '0';
       end if;
       for j in 0 to MULTIPLIERS-1 loop
-        tap := seq_slot*MULTIPLIERS + j;
-        if seq_phase = '0' then
-          sel_coef(j) <= EVEN_BRANCH_COEF(tap);
-          sel_data(j) <= even_samples(tap);
-        else
-          sel_coef(j) <= ODD_BRANCH_COEF(tap);
-          sel_data(j) <= odd_samples(tap);
-        end if;
+        a := (others => '0');
+        b := (others => '0');
+        sel_coef(j) <= ENTRY_NONE.coef;
+        for s in 0 to SLOTS-1 loop
+          if seq_slot = s then
+            entry := PRODUCT_LIST(s*MULTIPLIERS + j);
+            a := tap_sample(entry.tap_a);
+            if entry.paired then
+              b := tap_sample(entry.tap_b);
+            end if;
+            sel_coef(j) <= entry.coef;
+          end if;
+        end loop;
+        sel_data(j) <= resize(a, PRE_ADD_W) + resize(b, PRE_ADD_W);
       end loop;
       if srst_i = '1' then
         sel_vld <= '0';
@@ -228,7 +292,7 @@ begin
     end if;
   end process p_select;
 
-  -- Multiplies each selected sample by its coefficient, MULTIPLIERS
+  -- Multiplies each selected sample sum by its coefficient, MULTIPLIERS
   -- multipliers each used once per slot
   p_multiply : process(clk_i)
   begin
@@ -236,7 +300,6 @@ begin
       mult_vld   <= sel_vld;
       mult_first <= sel_first;
       mult_last  <= sel_last;
-      mult_phase <= sel_phase;
       for j in 0 to MULTIPLIERS-1 loop
         mult_terms(j) <= sel_data(j) * sel_coef(j);
       end loop;
@@ -246,58 +309,37 @@ begin
     end if;
   end process p_multiply;
 
-  -- Sums each slot's products and accumulates them over the SLOTS slots,
-  -- then stores the finished sum for the even or odd branch. An odd branch
-  -- sum completes an output pair
+  -- Sums each slot's products and accumulates them over the SLOTS slots.
+  -- The last slot completes the output.
   p_accumulate : process(clk_i)
-    variable slot_sum   : signed(ACCUM_WIDTH-1 downto 0);
-    variable branch_sum : signed(ACCUM_WIDTH-1 downto 0);
+    variable slot_sum  : signed(ACCUM_WIDTH-1 downto 0);
+    variable pair_sum  : signed(ACCUM_WIDTH-1 downto 0);
   begin
     if rising_edge(clk_i) then
-      sums_vld <= '0';
+      result_vld <= '0';
       if mult_vld = '1' then
         slot_sum := (others => '0');
         for j in 0 to MULTIPLIERS-1 loop
           slot_sum := slot_sum + resize(mult_terms(j), ACCUM_WIDTH);
         end loop;
         if mult_first = '1' then
-          branch_sum := slot_sum;
+          pair_sum := slot_sum;
         else
-          branch_sum := accum + slot_sum;
+          pair_sum := accum + slot_sum;
         end if;
-        accum <= branch_sum;
+        accum <= pair_sum;
         if mult_last = '1' then
-          if mult_phase = '0' then
-            even_sum <= branch_sum;
-          else
-            odd_sum  <= branch_sum;
-            sums_vld <= '1';
-          end if;
+          result     <= pair_sum;
+          result_vld <= '1';
         end if;
-      end if;
-      if srst_i = '1' then
-        sums_vld <= '0';
-        accum    <= (others => '0');
-        even_sum <= (others => '0');
-        odd_sum  <= (others => '0');
-      end if;
-    end if;
-  end process p_accumulate;
-
-  -- Adds the even and odd branch sums to form each decimated output
-  p_output : process(clk_i)
-  begin
-    if rising_edge(clk_i) then
-      result_vld <= sums_vld;
-      if sums_vld = '1' then
-        result <= even_sum + odd_sum;
       end if;
       if srst_i = '1' then
         result_vld <= '0';
+        accum      <= (others => '0');
         result     <= (others => '0');
       end if;
     end if;
-  end process p_output;
+  end process p_accumulate;
 
   -- currently a truncation rounding method depending on the generics
   data_o <= resize(shift_right(result, SHIFT_RIGHT_BITS), OUTPUT_DATA_WIDTH);
