@@ -6,361 +6,276 @@
 -- Description
 --   cocotb testbench for the CIC decimation filter.
 --
---   Sweeps a sine wave across normalised frequencies 0.0 to 0.5 in steps of
---   0.05, measures the output RMS power at each frequency, and prints a
---   frequency-response table.
+--   Every output is compared bit-exactly against cic_model.py, which uses
+--   the closed form of the filter rather than integrators and combs. Inputs
+--   are full scale, so any missing bit growth shows up as a mismatch.
+--   Outputs must arrive one per DECIMATION_RATE_R valid inputs, exactly
+--   2*N + 1 clocks after the input the decimator keeps.
+--
+--   Tests
+--     test_output_width       : b_o is OUTPUT_DATA_W bits
+--     test_impulses           : full scale impulses of both signs at every
+--                               decimation phase
+--     test_dc_full_scale      : the largest and the most negative DC input
+--     test_random_noise       : uniformly random full scale samples
+--     test_valid_gaps         : random gaps on a_vld_i with junk on a_i
+--     test_reset              : reset mid-stream restarts the filter and the
+--                               decimation phase
+--     test_frequency_response : a sine sweep, checked bit-exactly and plotted
+--                               against the theoretical response
 -------------------------------------------------------------------------------
 """
 
-import math
+import random
 from pathlib import Path
+
 import numpy as np
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 import pytest
 import cocotb
-from cocotb.clock    import Clock
-from cocotb.triggers import RisingEdge, ClockCycles
+from cocotb.clock import Clock
+from cocotb.triggers import ClockCycles, FallingEdge, ReadOnly, RisingEdge
 from cocotb_tools.runner import get_runner
+
+from cic_model import cic_growth, cic_magnitude, cic_model
 
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
 
 CLOCK_PERIOD_NS = 10
+NOISE_SAMPLES   = 4000
+SWEEP_POINTS    = 48
+SWEEP_SAMPLES   = 1024
 
-
-def _wrap16(x):
-    """
-    Cast an integer value or ndarray to int16 with two's-complement wraparound.
-
-    Arithmetic is kept in int32 to avoid numpy's undefined overflow behaviour
-    on signed integer dtypes.  This masks to 16 bits and reinterprets the
-    result as a signed 16-bit value, exactly as a hardware register does.
-    """
-    return (((np.asarray(x, dtype=np.int32) + 0x8000) & 0xFFFF) - 0x8000).astype(np.int16)
-
-def cic_decimate_by_2(x, n_stages=1, delay=1, _return_parts=False):
-    """
-    First-principles CIC decimator by 2 using int16 arithmetic with
-    two's-complement wraparound at every stage.
-
-    All internal accumulation and differencing is performed in int16.
-    Overflow wraps silently, mirroring fixed-point hardware behaviour.
-    The output is NOT gain-normalised (division would leave the int16 domain;
-    scale externally if needed).
-
-    Parameters
-    ----------
-    x : array_like
-        Input samples.  Floating-point values are rounded and clamped to
-        the int16 range [-32768, 32767] on entry.
-    n_stages : int
-        Number of integrator/comb stages (N).
-    delay : int
-        Comb differential delay (M).
-    _return_parts : bool
-        If True, return a dict of all intermediate stage signals
-        in addition to the final output.
-
-    Returns
-    -------
-    y : ndarray of int16
-        Decimated output (always returned).
-    parts : dict  (only when _return_parts=True)
-        Keys:
-          'input'                           – int16 input signal
-          'integrator_1' … 'integrator_N'  – int16 output of each integrator
-          'decimated'                       – int16 signal after downsample x2
-          'comb_1' … 'comb_N'              – int16 output of each comb stage
-          'output'                          – same as the last comb stage
-        Integrator/input arrays are at the input sample rate;
-        decimated/comb/output arrays are at half that rate.
-    """
-
-    # Quantise input to int16 (clamp then cast)
-    x = np.clip(
-        np.round(np.asarray(x, dtype=np.float64)), -32768, 32767
-    ).astype(np.int16)
-
-    parts = {"input": x.copy()} if _return_parts else {}
-
-    # ------------------------------------------------------------
-    # Integrator section  –  acc = (acc + x[n]) mod 2^16
-    # All arithmetic promoted to int32 so wrap is explicit via _wrap16.
-    # ------------------------------------------------------------
-    integ = x.copy()
-
-    for stage in range(n_stages):
-        running_sum = np.zeros(len(integ), dtype=np.int16)
-
-        for i in range(len(integ)):
-            prev = np.int32(running_sum[i - delay]) if i >= delay else np.int32(0)
-            running_sum[i] = _wrap16(np.int32(integ[i]) + prev)
-
-        integ = running_sum
-
-        if _return_parts:
-            parts[f"integrator_{stage + 1}"] = integ.copy()
-
-    # ------------------------------------------------------------
-    # Decimate by 2  –  keep every other sample (no arithmetic, no wrap)
-    # ------------------------------------------------------------
-    decimated = integ[::2].copy()
-
-    if _return_parts:
-        parts["decimated"] = decimated.copy()
-
-    # ------------------------------------------------------------
-    # Comb section  –  y[n] = (x[n] - x[n-M]) mod 2^16
-    # ------------------------------------------------------------
-    comb = decimated.copy()
-
-    for stage in range(n_stages):
-        out = np.zeros(len(comb), dtype=np.int16)
-
-        for i in range(len(comb)):
-            delayed = np.int32(comb[i - delay]) if i >= delay else np.int32(0)
-            out[i] = _wrap16(np.int32(comb[i]) - delayed)
-            # if i < 10 and _return_parts==True:
-            #     print(f"i       : {i}  ,  stage : {stage}")
-            #     print(f"comb[i - delay] : {comb[i - delay]}")
-            #     print(f"comb[i]         : {comb[i]}")
-            #     print(f'delayed : {delayed}')
-            #     print(f'np.int32(comb[i]) - delayed : {np.int32(comb[i]) - delayed}')
-            #     print(f'out[i]  : {out[i]}\n')
-
-        comb = out
-
-        if _return_parts:
-            parts[f"comb_{stage + 1}"] = comb.copy()
-
-    if _return_parts:
-        parts["output"] = comb.copy()
-        return comb, parts
-
-    return comb
-
-
-def get_sim_output(dut, f_norm, samples_input):
-    input_bit_width = dut.INPUT_DATA_W.value
-    decimation_rate = dut.DECIMATION_RATE_R.value
-    n_taps = dut.NUMBER_TAPS_N.value
-    dut_delay = dut.DIFFERENTIAL_DELAY.value
-
-    max_value=(2**(input_bit_width-1))-1
-    n = np.arange(samples_input)
-    x = np.round(max_value * np.sin(2 * np.pi * f_norm * n)).astype(np.int16)
-    assert decimation_rate == 2
-
-    sim_values = cic_decimate_by_2(x, n_taps, dut_delay, _return_parts=False)
-    return sim_values
+# (R, M, N, INPUT_DATA_W, OUTPUT_DATA_W) configurations run by the runner
+CONFIGS = [
+    (2, 1, 1, 16, 16),   # the original configuration
+    (4, 1, 3, 16, 16),
+    (8, 2, 4, 12, 16),   # 16 bits of growth, wider output than input
+    (5, 1, 2, 16, 16),   # R*M not a power of two, DC gain 25/64
+    (3, 2, 2, 10, 24),   # output wider than the accumulator
+    (1, 3, 2, 8, 8),     # no decimation, a moving sum of 3
+]
 
 # ---------------------------------------------------------------------------
-# Initialisation coroutine
+# Helpers
 # ---------------------------------------------------------------------------
+
+class Config:
+    """Generics of the DUT under test."""
+
+    def __init__(self, dut):
+        self.rate         = int(dut.DECIMATION_RATE_R.value)
+        self.delay        = int(dut.DIFFERENTIAL_DELAY.value)
+        self.stages       = int(dut.NUMBER_TAPS_N.value)
+        self.input_width  = int(dut.INPUT_DATA_W.value)
+        self.output_width = int(dut.OUTPUT_DATA_W.value)
+        self.latency      = 2 * self.stages + 1
+        self.min          = -(1 << (self.input_width - 1))
+        self.max          = (1 << (self.input_width - 1)) - 1
+
+    def __str__(self):
+        return (f"R={self.rate} M={self.delay} N={self.stages} "
+                f"in={self.input_width} out={self.output_width}")
+
+    def model(self, samples):
+        return cic_model(samples, self.rate, self.delay, self.stages,
+                         self.input_width, self.output_width)
+
 
 async def initialise(dut):
-    """Start clock, assert synchronous reset, flush pipeline."""
-    dut._log.info("=== initialise: starting clock and reset ===")
-
+    """Start the clock and hold reset for a few cycles."""
     cocotb.start_soon(Clock(dut.clk_i, CLOCK_PERIOD_NS, unit="ns").start())
-
     dut.srst_i.value  = 1
     dut.a_i.value     = 0
     dut.a_vld_i.value = 0
-
-    # Hold reset for several cycles
-    await ClockCycles(dut.clk_i, 8)
-
-    # De-assert on a rising edge, then wait for pipeline to drain
-    await RisingEdge(dut.clk_i)
+    await ClockCycles(dut.clk_i, 4)
+    await FallingEdge(dut.clk_i)
     dut.srst_i.value = 0
-    await ClockCycles(dut.clk_i, 10)
-
-    dut._log.info("=== initialise: complete ===")
 
 
-# ---------------------------------------------------------------------------
-# Input driver coroutine
-# ---------------------------------------------------------------------------
-
-async def sine_inputter(dut, number_samples, norm_freq, bit_width):
-    """
-    Drive a_i with a sine wave over number_samples clock cycles.
-
-    Args:
-        dut:            cocotb DUT handle
-        number_samples: number of samples to drive
-        norm_freq:      normalised frequency (0.0 <= norm_freq < 0.5),
-                        expressed as a fraction of the sample rate.
-                        e.g. 0.1 => sine completes one cycle every 10 samples
-        bit_width:      bit width of a_i (signed two's-complement).
-                        e.g. 16 => range [-32768, 32767]
-    """
-    max_val = (2**(bit_width-1)) - 1   # e.g.  32767 for 16-bit
-
-    for counter in range(number_samples):
-        sine_float = math.sin(2.0 * math.pi * norm_freq * counter)
-        sine_int   = int(round(sine_float * max_val))
-        dut.a_i.value     = sine_int
-        dut.a_vld_i.value = 1
-        await RisingEdge(dut.clk_i)
-
-    # De-assert valid after the burst
+async def restart(dut):
+    """Pulse srst_i so the next stream starts from a cleared filter."""
+    await FallingEdge(dut.clk_i)
+    dut.srst_i.value  = 1
     dut.a_vld_i.value = 0
+    await ClockCycles(dut.clk_i, 2)
+    await FallingEdge(dut.clk_i)
+    dut.srst_i.value = 0
 
 
-# ---------------------------------------------------------------------------
-# Output power measurement coroutine
-# ---------------------------------------------------------------------------
-
-async def output_collect(dut, number_samples):
+async def stream(dut, config, samples, gaps=None, junk=None):
     """
-    Collect number_samples valid output samples from b_o / b_vld_o
-
-    The result is returned so the caller can retrieve it after
-    awaiting this coroutine (cocotb tasks cannot return values directly).
-
-    Args:
-        dut:            cocotb DUT handle
-        number_samples: how many valid output samples to collect
+    Drive the samples on falling edges with gaps[k] idle clocks before sample
+    k, collecting b_o whenever b_vld_o is high. Returns (outputs, latencies),
+    the latency of each output from the input the decimator kept.
     """
-    samples = []
+    gaps = gaps or [0] * len(samples)
+    schedule = []
+    for sample, gap in zip(samples, gaps):
+        schedule += [None] * gap + [sample]
+    schedule += [None] * (config.latency + 2)
 
-    while len(samples) < number_samples:
+    outputs, latencies, sampled_at = [], [], []
+    for edge, sample in enumerate(schedule):
+        await FallingEdge(dut.clk_i)
+        if sample is None:
+            dut.a_i.value     = junk() if junk else 0
+            dut.a_vld_i.value = 0
+        else:
+            dut.a_i.value     = sample
+            dut.a_vld_i.value = 1
+            sampled_at.append(edge)
         await RisingEdge(dut.clk_i)
+        await ReadOnly()
         if dut.b_vld_o.value == 1:
-            samples.append(int(dut.b_o.value.to_signed()))
+            kept = sampled_at[len(outputs) * config.rate]
+            outputs.append(dut.b_o.value.to_signed())
+            latencies.append(edge - kept + 1)
+    return outputs, latencies
 
-    # store output samples
-    return samples
+
+async def check_stream(dut, config, name, samples, gaps=None, junk=None):
+    """Stream the samples and compare every output with the model."""
+    outputs, latencies = await stream(dut, config, samples, gaps, junk)
+    expected = config.model(samples)
+
+    assert len(outputs) == len(expected), (
+        f"{name}: {len(samples)} inputs gave {len(outputs)} outputs, expected {len(expected)}"
+    )
+    assert set(latencies) == {config.latency}, (
+        f"{name}: latencies {sorted(set(latencies))}, expected {config.latency}"
+    )
+    mismatches = [(m, got, exp) for m, (got, exp) in enumerate(zip(outputs, expected)) if got != exp]
+    for m, got, exp in mismatches[:10]:
+        dut._log.error(f"{name}: output {m} was {got}, expected {exp}")
+    dut._log.info(f"{config} {name}: {len(outputs) - len(mismatches)}/{len(outputs)} bit-exact")
+    assert not mismatches, f"{name}: {len(mismatches)} of {len(outputs)} outputs differ from the model"
+    return outputs
 
 # ---------------------------------------------------------------------------
-# Main test
+# Tests
 # ---------------------------------------------------------------------------
 
 @cocotb.test()
-async def test_cic_decimator_across_frequencies(dut):
+async def test_output_width(dut):
+    """b_o is OUTPUT_DATA_W bits wide."""
+    config = Config(dut)
+    assert len(dut.b_o) == config.output_width, f"b_o is {len(dut.b_o)} bits"
+
+
+@cocotb.test()
+async def test_impulses(dut):
+    """Full scale impulses of both signs at every decimation phase."""
+    config = Config(dut)
+    await initialise(dut)
+    length = config.rate * (config.stages * config.delay + 3)
+    for phase in range(config.rate):
+        for amplitude in (config.max, config.min):
+            await restart(dut)
+            samples = [0] * length
+            samples[phase] = amplitude
+            await check_stream(dut, config, f"impulse {amplitude} at phase {phase}", samples)
+
+
+@cocotb.test()
+async def test_dc_full_scale(dut):
+    """The largest and most negative DC inputs, the worst case for bit growth."""
+    config = Config(dut)
+    await initialise(dut)
+    length = config.rate * (config.stages * config.delay + 10)
+    for level in (config.max, config.min):
+        await restart(dut)
+        outputs = await check_stream(dut, config, f"DC {level}", [level] * length)
+        dut._log.info(f"DC {level} settles to {outputs[-1]}")
+
+
+@cocotb.test()
+async def test_random_noise(dut):
+    """Uniformly random full scale samples, one per clock."""
+    config = Config(dut)
+    await initialise(dut)
+    rng = random.Random(1)
+    samples = [rng.randint(config.min, config.max) for _ in range(NOISE_SAMPLES)]
+    await check_stream(dut, config, "random noise", samples)
+
+
+@cocotb.test()
+async def test_valid_gaps(dut):
+    """Gaps of 0 to 3 clocks between valid inputs, with junk on a_i in the gaps."""
+    config = Config(dut)
+    await initialise(dut)
+    rng = random.Random(2)
+    samples = [rng.randint(config.min, config.max) for _ in range(NOISE_SAMPLES // 2)]
+    gaps = [rng.randint(0, 3) for _ in samples]
+    await check_stream(dut, config, "valid gaps", samples, gaps,
+                       junk=lambda: rng.randint(config.min, config.max))
+
+
+@cocotb.test()
+async def test_reset(dut):
     """
-    Sweep input sine frequency from 0.0 to 0.50 in steps of 0.05 and
-    measure the output RMS power at each frequency to characterise the
-    filter's frequency response.
+    Reset with the filter full and the decimator mid-count; the next stream
+    behaves as if from power up, keeping its first sample.
     """
-    input_bit_width = dut.INPUT_DATA_W.value
-    decimation_rate = dut.DECIMATION_RATE_R.value
-    n_taps = dut.NUMBER_TAPS_N.value
+    config = Config(dut)
+    await initialise(dut)
+    rng = random.Random(3)
+    first = [rng.randint(config.min, config.max) for _ in range(5 * config.rate + 1)]
+    await check_stream(dut, config, "before reset", first)
 
-    # Full-scale peak amplitude for normalisation
-    full_scale = (1 << (input_bit_width - 1)) - 1
+    # leave the decimator part way through a count before resetting
+    await stream(dut, config, [config.max] * (config.rate + 1))
+    await restart(dut)
+    second = [rng.randint(config.min, config.max) for _ in range(20 * config.rate)]
+    await check_stream(dut, config, "after reset", second)
 
-    # Number of complete sine cycles to drive at every frequency.
-    # Using a whole number of cycles ensures the measurement window starts
-    # and ends at the same phase, eliminating spectral leakage from the
-    # RMS estimate.
-    NUM_CYCLES = 30
 
-    norm_freqs    = []
-    output_powers = []
+@cocotb.test()
+async def test_frequency_response(dut):
+    """
+    Full scale sines from DC to half the input rate, checked bit-exactly.
+    The measured gain is plotted against the theoretical response in
+    cic_freq_response.png in the build directory.
+    """
+    config = Config(dut)
+    await initialise(dut)
 
-    # for freq in np.arange(0.1, 0.2, 0.1):
-    for freq in np.arange(0.001, 0.501, 0.001):
+    freqs = np.linspace(0.0, 0.5, SWEEP_POINTS)
+    settle = config.stages * config.delay + 2
+    scale = 2.0 ** (config.input_width - config.output_width)   # back to input LSBs
+    gains = []
+    for f in freqs:
+        await restart(dut)
+        n = np.arange(SWEEP_SAMPLES)
+        samples = [int(v) for v in np.round(config.max * np.cos(2 * np.pi * f * n))]
+        outputs = await check_stream(dut, config, f"sine {f:.4f}", samples)
+        steady = np.array(outputs[settle:], dtype=float) * scale
+        gains.append(np.sqrt(2 * np.mean(steady ** 2)) / config.max if f > 0 else abs(steady.mean()) / config.max)
 
-        # Samples per cycle at this frequency, rounded to the nearest integer
-        # so we always drive an exact whole number of periods.
-        number_samples = round(NUM_CYCLES / freq)
+    growth = cic_growth(config.rate, config.delay, config.stages)
+    dc_gain = (config.rate * config.delay) ** config.stages / 2 ** growth
+    fine = np.linspace(0.0, 0.5, 1000)
+    theory = cic_magnitude(fine, config.rate, config.delay, config.stages)
+    measured = np.array(gains) / max(gains[0], 1e-12)
 
-        await initialise(dut)
-
-        # Shared result container — tasks cannot return values directly
-        output_values = [None] * math.floor(number_samples / decimation_rate)
-
-        # Start input driver and output measurement concurrently
-        input_task  = cocotb.start_soon(
-            sine_inputter(dut, number_samples, freq, input_bit_width)
-        )
-        #CLAUDE please change this to extract the output power
-        output_task = cocotb.start_soon(
-            output_collect(dut, math.floor(number_samples / decimation_rate))
-        )
-        #claude please calculate power_result here
-
-        # Wait for both to complete
-        await input_task
-        output_values = await output_task
-
-        #CLAUDE PLEASE add in a cic_decimate_by_2 where the outputs are collected
-
-        norm_freqs.append(freq)
-        rms_power = math.sqrt(sum(s * s for s in output_values) / len(output_values))
-        # Normalise RMS power to [0.0, 1.0] relative to full-scale amplitude
-        normalised_power = rms_power / full_scale
-        output_powers.append(normalised_power)
-
-        dut._log.info(
-            f"freq={freq:.3f}  samples={number_samples}"
-            f"  output_rms_power={rms_power:.3f}"
-            f"  normalised={normalised_power:.4f}"
-            f"  number_samples={number_samples}"
-        )
-
-        numpy_output_values = np.array(output_values, dtype=np.int16)
-        #Run the simulation and get the output
-        sim_output_values = get_sim_output(dut, freq, number_samples)
-
-        tol = 1
-
-        for i, (sim, ref) in enumerate(zip(sim_output_values, numpy_output_values)):
-            diff = abs(int(sim) - int(ref))
-            assert diff <= tol, (
-                f"Mismatch at index {i}: sim={sim}, ref={ref}, diff={diff}"
-            )
-
-    # Print frequency-response table
-    dut._log.info("===== Frequency Response Table =====")
-    print("\n===== CIC Decimator Frequency Response =====")
-    print(f"{'Norm Freq':>12}  {'Norm RMS Power':>14}")
-    print("-" * 30)
-    for f, p in zip(norm_freqs, output_powers):
-        print(f"  {f:>10.3f}  {p:>14.4f}")
-    print("=" * 30)
-    # Plot frequency response
-    # Convert to dB, guarding against zero power (log of zero is undefined)
-    output_powers_db = [
-        20 * math.log10(p) if p > 0 else -math.inf
-        for p in output_powers
-    ]
-
-    fig, (ax_lin, ax_db) = plt.subplots(2, 1, figsize=(9, 7))
-    fig.suptitle(
-        f"CIC Decimator Frequency Response\n"
-        f"(R={decimation_rate}, {input_bit_width}-bit input)",
-        fontsize=13
-    )
-
-    # Linear plot
-    ax_lin.plot(norm_freqs, output_powers, color="steelblue", linewidth=1.5)
-    ax_lin.set_xlabel("Normalised Frequency (x Fs)")
-    ax_lin.set_ylabel("Normalised RMS Power")
-    ax_lin.set_xlim(0, max(norm_freqs))
-    ax_lin.set_ylim(bottom=0)
-    ax_lin.grid(True, linestyle="--", alpha=0.5)
-    ax_lin.set_title("Linear Scale")
-
-    # dB plot
-    ax_db.plot(norm_freqs, output_powers_db, color="darkorange", linewidth=1.5)
-    ax_db.set_xlabel("Normalised Frequency (x Fs)")
-    ax_db.set_ylabel("Normalised RMS Power (dB)")
-    ax_db.set_xlim(0, max(norm_freqs))
-    ax_db.grid(True, linestyle="--", alpha=0.5)
-    ax_db.set_title("dB Scale")
-
-    plt.tight_layout()
-    plot_path = f'./cic_freq_response_{n_taps}_taps.png'
-    plt.savefig(plot_path, dpi=150)
+    fig, ax = plt.subplots(figsize=(9, 5))
+    ax.plot(fine, 20 * np.log10(np.maximum(theory, 1e-6)), label="theory |H(f)| / H(0)")
+    ax.plot(freqs, 20 * np.log10(np.maximum(measured, 1e-6)), "o", ms=4, label="measured, bit-exact")
+    ax.set_xlabel("Normalised input frequency (x Fs in)")
+    ax.set_ylabel("Gain relative to DC (dB)")
+    ax.set_ylim(-100, 5)
+    ax.grid(True, linestyle="--", alpha=0.5)
+    ax.set_title(f"CIC decimator, {config}, DC gain {dc_gain:g} relative to unity scaling")
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig("cic_freq_response.png", dpi=120)
     plt.close(fig)
-    dut._log.info(f"Frequency response plot saved to {plot_path}")
-
+    dut._log.info("frequency response plot saved to cic_freq_response.png")
 
 # ---------------------------------------------------------------------------
 # pytest runner
@@ -372,9 +287,19 @@ BUILD_DIR = TB_DIR / "sim_build"
 
 
 @pytest.mark.prod
-def test_dec_cic_filter_runner():
+@pytest.mark.parametrize("rate, delay, stages, input_width, output_width", CONFIGS,
+                         ids=lambda c: str(c))
+def test_dec_cic_filter_runner(rate, delay, stages, input_width, output_width):
     """Build dec_cic_filter with NVC and run the cocotb tests in this module."""
     runner = get_runner("nvc")
+    build_dir = BUILD_DIR / f"r{rate}_m{delay}_n{stages}_in{input_width}_out{output_width}"
+    parameters = {
+        "DECIMATION_RATE_R": rate,
+        "DIFFERENTIAL_DELAY": delay,
+        "NUMBER_TAPS_N": stages,
+        "INPUT_DATA_W": input_width,
+        "OUTPUT_DATA_W": output_width,
+    }
 
     runner.build(
         sources=[
@@ -387,25 +312,21 @@ def test_dec_cic_filter_runner():
         ],
         hdl_library="vhdl_common",
         build_args=["--std=2008"],
-        build_dir=BUILD_DIR,
+        build_dir=build_dir,
     )
 
     runner.build(
         sources=[SRC_DIR / "dsp" / "dec_cic_filter.vhd"],
         hdl_toplevel="dec_cic_filter",
         build_args=["--std=2008"],
-        build_dir=BUILD_DIR,
+        build_dir=build_dir,
+        parameters=parameters,
     )
 
     runner.test(
         hdl_toplevel="dec_cic_filter",
         test_module="dec_cic_filter_tb",
-        test_dir=TB_DIR,
-        parameters={
-            "DECIMATION_RATE_R": 2,
-            "INPUT_DATA_W": 16,
-            "DIFFERENTIAL_DELAY": 1,
-            "NUMBER_TAPS_N": 1,
-        },
+        test_dir=build_dir,
+        parameters=parameters,
         test_args=["--wave=wave.vcd", "--dump-arrays"],
     )
