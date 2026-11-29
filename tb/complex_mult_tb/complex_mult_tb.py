@@ -16,7 +16,8 @@
 --                                from 0, +/-1, 2, 406 and both extremes
 --     test_random              : uniformly random full scale inputs
 --     test_valid_gaps          : random gaps on vld_i with junk inputs between
---     test_reset               : vld_o and the outputs clear in reset
+--     test_reset               : vld_o clears in reset; the data registers
+--                                have no reset, so only vld_o is checked
 -------------------------------------------------------------------------------
 """
 
@@ -160,7 +161,11 @@ async def test_valid_gaps(dut):
 
 @cocotb.test()
 async def test_reset(dut):
-    """vld_o and both outputs are zero in reset, even with inputs held valid."""
+    """
+    vld_o stays low in reset, even with inputs held valid and the pipeline
+    full, and no stale output appears after it. The data registers are not
+    reset, so c_real_o and c_imag_o are not checked while vld_o is low.
+    """
     await initialise(dut)
     low, high = limits(dut)
     await FallingEdge(dut.clk_i)
@@ -172,9 +177,6 @@ async def test_reset(dut):
         await RisingEdge(dut.clk_i)
         await ReadOnly()
         assert dut.vld_o.value == 0, "vld_o high in reset"
-        assert dut.c_real_o.value.to_signed() == 0 and dut.c_imag_o.value.to_signed() == 0, (
-            "outputs not cleared by reset"
-        )
     await FallingEdge(dut.clk_i)
     dut.srst_i.value = 0
     drive(dut, Value(0, 0), Value(0, 0), 0)
