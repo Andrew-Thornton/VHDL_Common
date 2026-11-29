@@ -1,10 +1,14 @@
 -------------------------------------------------------------------------------
 -- Author        : Andrew Thornton
 -- Creation Date : 2023-Dec-08
--- Standard      : VDHL 2008
+-- Standard      : VHDL 2008
 -------------------------------------------------------------------------------
 -- Rev  Author        Description
 -- 1.0  A. Thornton   Module Creation
+-------------------------------------------------------------------------------
+-- Description:
+-- Registered NAND gate, c_o = a_i nand b_i on each rising edge, one clock of
+-- latency. A synchronous, active-high srst_i forces c_o low.
 -------------------------------------------------------------------------------
 
 library ieee;
@@ -25,7 +29,8 @@ architecture rtl of nand_gate is
 
 begin
 
-  main_proc : process(clk_i)
+  -- Registers the NAND of the inputs, cleared by srst_i
+  p_nand_gate : process(clk_i)
   begin
     if rising_edge(clk_i) then
       c_o <= a_i nand b_i;
@@ -33,6 +38,6 @@ begin
         c_o <= '0';
       end if;
     end if;
-  end process main_proc;
+  end process p_nand_gate;
 
 end rtl;
