@@ -1,10 +1,14 @@
 -------------------------------------------------------------------------------
 -- Author        : Andrew Thornton
 -- Creation Date : 2023-Dec-08
--- Standard      : VDHL 2008
+-- Standard      : VHDL 2008
 -------------------------------------------------------------------------------
 -- Rev  Author        Description
 -- 1.0  A. Thornton   Module Creation
+-------------------------------------------------------------------------------
+-- Description:
+-- Registered NOT gate, b_o = not a_i on each rising edge, one clock of
+-- latency. A synchronous, active-high srst_i forces b_o low.
 -------------------------------------------------------------------------------
 
 library ieee;
@@ -24,7 +28,8 @@ architecture rtl of not_gate is
 
 begin
 
-  main_proc : process(clk_i)
+  -- Registers the NOT of the inputs, cleared by srst_i
+  p_not_gate : process(clk_i)
   begin
     if rising_edge(clk_i) then
       b_o <= not(a_i);
@@ -32,6 +37,6 @@ begin
         b_o <= '0';
       end if;
     end if;
-  end process main_proc;
+  end process p_not_gate;
 
 end rtl;
