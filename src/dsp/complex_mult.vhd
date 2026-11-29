@@ -11,6 +11,10 @@
 -- Two clocks of latency: the four products are registered, then summed. The
 -- outputs are 2*INPUT_DATA_W+1 bits, which holds every result exactly,
 -- including (-2**(W-1))*(-2**(W-1)) - (-2**(W-1))*(2**(W-1)-1).
+--
+-- srst_i clears only the valid pipeline. The data registers have no reset,
+-- for timing and so synthesis can place them in the DSP pipeline registers,
+-- so c_real_o and c_imag_o are only meaningful while vld_o is high.
 -------------------------------------------------------------------------------
 
 library ieee;
@@ -52,7 +56,7 @@ architecture rtl of complex_mult is
 begin
 
   -- Forms the four cross products, then combines them into the real and
-  -- imaginary parts of the result, with vld_i delayed alongside
+  -- imaginary parts of the result. No reset, see the description.
   p_complex_mult : process(clk_i)
   begin
     if rising_edge(clk_i) then
@@ -60,24 +64,24 @@ begin
       ai_bi <= a_imag_i * b_imag_i;
       ar_bi <= a_real_i * b_imag_i;
       ai_br <= a_imag_i * b_real_i;
-      vld_z <= vld_i;
 
       c_real <= resize(ar_br, c_real_o'length) - resize(ai_bi, c_real_o'length);
       c_imag <= resize(ar_bi, c_imag_o'length) + resize(ai_br, c_imag_o'length);
-      vld_zz <= vld_z;
+    end if;
+  end process p_complex_mult;
 
+  -- Delays vld_i alongside the two data stages, cleared by srst_i
+  p_valid : process(clk_i)
+  begin
+    if rising_edge(clk_i) then
+      vld_z  <= vld_i;
+      vld_zz <= vld_z;
       if srst_i = '1' then
-        ar_br  <= (others => '0');
-        ai_bi  <= (others => '0');
-        ar_bi  <= (others => '0');
-        ai_br  <= (others => '0');
         vld_z  <= '0';
-        c_real <= (others => '0');
-        c_imag <= (others => '0');
         vld_zz <= '0';
       end if;
     end if;
-  end process p_complex_mult;
+  end process p_valid;
 
   c_real_o <= c_real;
   c_imag_o <= c_imag;
