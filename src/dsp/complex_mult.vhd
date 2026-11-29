@@ -2,7 +2,15 @@
 -- Author        : Andrew Thornton
 -- Standard      : VHDL 2008
 -------------------------------------------------------------------------------
--- Description   : a 4 multiplier complex multiplier
+-- Description   : a 4 multiplier complex multiplier, c = a * b
+--
+-- Writing a = ar + j*ai and b = br + j*bi
+--
+--   c = (ar*br - ai*bi) + j*(ar*bi + ai*br)
+--
+-- Two clocks of latency: the four products are registered, then summed. The
+-- outputs are 2*INPUT_DATA_W+1 bits, which holds every result exactly,
+-- including (-2**(W-1))*(-2**(W-1)) - (-2**(W-1))*(2**(W-1)-1).
 -------------------------------------------------------------------------------
 
 library ieee;
@@ -29,38 +37,50 @@ end complex_mult;
 
 architecture rtl of complex_mult is
 
-  signal ac : signed((2*INPUT_DATA_W)-1 downto 0) := (others => '0');
-  signal bd : signed((2*INPUT_DATA_W)-1 downto 0) := (others => '0');
-  signal ad : signed((2*INPUT_DATA_W)-1 downto 0) := (others => '0');
-  signal bc : signed((2*INPUT_DATA_W)-1 downto 0) := (others => '0');  
+  -- clock 1, the four products
+  signal ar_br : signed((2*INPUT_DATA_W)-1 downto 0) := (others => '0');
+  signal ai_bi : signed((2*INPUT_DATA_W)-1 downto 0) := (others => '0');
+  signal ar_bi : signed((2*INPUT_DATA_W)-1 downto 0) := (others => '0');
+  signal ai_br : signed((2*INPUT_DATA_W)-1 downto 0) := (others => '0');
   signal vld_z : std_logic := '0';
 
+  -- clock 2, the real and imaginary sums
   signal c_real : signed(2*INPUT_DATA_W downto 0) := (others => '0');
   signal c_imag : signed(2*INPUT_DATA_W downto 0) := (others => '0');
-  signal vld_zz : std_logic:= '0';
+  signal vld_zz : std_logic := '0';
 
 begin
 
-  --the following computes
-  --  (a + bi) * (c + di)
-  -- =(ac - bd) + (ad + bc)i
-  process(clk_i)
+  -- Forms the four cross products, then combines them into the real and
+  -- imaginary parts of the result, with vld_i delayed alongside
+  p_complex_mult : process(clk_i)
   begin
     if rising_edge(clk_i) then
-      ac <= a_real_i * b_real_i;
-      bd <= a_imag_i * b_imag_i;
-      ad <= a_real_i * b_imag_i;
-      bc <= a_imag_i * b_real_i;
+      ar_br <= a_real_i * b_real_i;
+      ai_bi <= a_imag_i * b_imag_i;
+      ar_bi <= a_real_i * b_imag_i;
+      ai_br <= a_imag_i * b_real_i;
       vld_z <= vld_i;
 
-      c_real <= resize(ac, c_real_o'length) - resize(bd, c_real_o'length);
-      c_imag <= resize(ad, c_imag_o'length) + resize(bc, c_imag_o'length);
+      c_real <= resize(ar_br, c_real_o'length) - resize(ai_bi, c_real_o'length);
+      c_imag <= resize(ar_bi, c_imag_o'length) + resize(ai_br, c_imag_o'length);
       vld_zz <= vld_z;
+
+      if srst_i = '1' then
+        ar_br  <= (others => '0');
+        ai_bi  <= (others => '0');
+        ar_bi  <= (others => '0');
+        ai_br  <= (others => '0');
+        vld_z  <= '0';
+        c_real <= (others => '0');
+        c_imag <= (others => '0');
+        vld_zz <= '0';
+      end if;
     end if;
-  end process;
+  end process p_complex_mult;
 
   c_real_o <= c_real;
   c_imag_o <= c_imag;
-  vld_o <= vld_zz;
+  vld_o    <= vld_zz;
 
 end rtl;
