@@ -41,8 +41,10 @@
 --       Reset while the pipeline is busy and after an odd number of inputs,
 --       then checks a new stream starts cleanly on the even phase.
 --   test_multiplier_count
---       The DUT instantiates ceil(ceil(TAPS/2) / CLOCKS_PER_INPUT)
---       multipliers, no more than TAPS/CLOCKS_PER_INPUT.
+--       The DUT instantiates ceil(PRODUCTS / (2*CLOCKS_PER_INPUT))
+--       multipliers, where PRODUCTS skips zero taps and shares one product
+--       between equal mirrored taps. For the half-band sets that is about a
+--       quarter of TAPS/CLOCKS_PER_INPUT.
 --
 --   test_rfsoc_half_band_coefficients (pytest only, no simulator)
 --       Each PG269 set in fir_filter_pkg is a valid half-band filter, which
@@ -81,6 +83,7 @@ from cocotb_tools.runner import get_runner
 
 from polyphase_decimator_model import (
     polyphase_decimator_model,
+    products,
     multipliers,
     slots,
     latency_clocks,
@@ -167,16 +170,17 @@ class DecimatorConfig:
         self.input_width      = int(dut.INPUT_DATA_WIDTH.value)
         self.output_width     = int(dut.OUTPUT_DATA_WIDTH.value)
 
-        self.multipliers = multipliers(self.taps, self.clocks_per_input)
-        self.slots       = slots(self.taps, self.clocks_per_input)
-        self.latency     = latency_clocks(self.taps, self.clocks_per_input)
+        self.products    = products(self.coefficients)
+        self.multipliers = multipliers(self.coefficients, self.clocks_per_input)
+        self.slots       = slots(self.coefficients, self.clocks_per_input)
+        self.latency     = latency_clocks(self.coefficients, self.clocks_per_input)
         self.amplitude   = safe_amplitude(self.coefficients, self.shift_right_bits,
                                           self.input_width, self.output_width)
 
     def log(self, dut):
         dut._log.info(
             f"{self.filter_select}: TAPS={self.taps} CLOCKS_PER_INPUT={self.clocks_per_input} "
-            f"MULTIPLIERS={self.multipliers} SLOTS={self.slots} "
+            f"PRODUCTS={self.products} MULTIPLIERS={self.multipliers} SLOTS={self.slots} "
             f"latency={self.latency} SHIFT_RIGHT_BITS={self.shift_right_bits} "
             f"amplitude={self.amplitude}"
         )
@@ -643,7 +647,7 @@ async def test_reset_mid_stream(dut):
 
 @cocotb.test()
 async def test_multiplier_count(dut):
-    """The DUT shares ceil(ceil(TAPS/2) / CLOCKS_PER_INPUT) multipliers."""
+    """The DUT shares ceil(PRODUCTS / (2*CLOCKS_PER_INPUT)) multipliers."""
     config = DecimatorConfig(dut)
     config.log(dut)
 

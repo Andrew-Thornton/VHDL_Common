@@ -19,7 +19,9 @@
 --   is ~2^40, and >> on a numpy int64 is an arithmetic (floor) shift like
 --   numeric_std shift_right on a signed.
 --
---   The resource and timing helpers mirror the constants in the RTL.
+--   The resource and timing helpers mirror the constants in the RTL: a pair
+--   of inputs needs one product per non-zero tap, with mirrored taps of equal
+--   value sharing one product of their summed samples.
 """
 
 import numpy as np
@@ -39,24 +41,35 @@ def polyphase_decimator_model(x, coefficients, shift_right_bits):
     return full_rate[1::2] >> shift_right_bits
 
 
-def branch_taps(taps):
-    """Length of the longer polyphase branch, ceil(TAPS/2)."""
-    return (taps + 1) // 2
+def products(coefficients):
+    """
+    Products per output pair, PRODUCTS in the RTL: zero taps are skipped and
+    a tap equal to its mirror h[TAPS-1-j] shares that tap's product.
+    """
+    h = list(coefficients)
+    taps = len(h)
+    count = 0
+    for j, c in enumerate(h):
+        mirror = taps - 1 - j
+        shared_with_lower = mirror < j and h[mirror] == c
+        if c != 0 and not shared_with_lower:
+            count += 1
+    return max(1, count)
 
 
-def multipliers(taps, clocks_per_input):
-    """Multipliers the RTL instantiates, ceil(ceil(TAPS/2) / CLOCKS_PER_INPUT)."""
-    return -(-branch_taps(taps) // clocks_per_input)
+def multipliers(coefficients, clocks_per_input):
+    """Multipliers the RTL instantiates, ceil(PRODUCTS / (2*CLOCKS_PER_INPUT))."""
+    return -(-products(coefficients) // (2 * clocks_per_input))
 
 
-def slots(taps, clocks_per_input):
-    """Clocks the RTL spends issuing products for each input."""
-    return -(-branch_taps(taps) // multipliers(taps, clocks_per_input))
+def slots(coefficients, clocks_per_input):
+    """Clocks the RTL spends issuing products for each pair of inputs."""
+    return -(-products(coefficients) // multipliers(coefficients, clocks_per_input))
 
 
-def latency_clocks(taps, clocks_per_input):
+def latency_clocks(coefficients, clocks_per_input):
     """Clocks from the odd input of a pair being registered to vld_o rising."""
-    return slots(taps, clocks_per_input) + 3
+    return slots(coefficients, clocks_per_input) + 2
 
 
 def safe_amplitude(coefficients, shift_right_bits, input_width, output_width):
