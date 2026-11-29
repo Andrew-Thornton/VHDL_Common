@@ -9,14 +9,14 @@
 -- 2.1  A. Thornton  2026-Nov-28  pytest runner replaces the Makefile
 -------------------------------------------------------------------------------
 -- Description
---   cocotb testbench for the xor_gate entity, equivalent to the legacy VHDL
---   testbench xor_gate_tb.vhd kept alongside it in this directory.
+--   cocotb testbench for the xor_gate entity. It replaces the original VHDL
+--   testbench xor_gate_tb.vhd, which it was ported from.
 --
 --   The DUT is a registered 2-input XOR gate with a synchronous, active-high
 --   reset that forces c_o low. c_o updates on the rising edge after the
 --   inputs are applied.
 --
---   Timing matches the legacy testbench: a 1 MHz clock, reset held for
+--   Timing matches the original VHDL testbench: a 1 MHz clock, reset held for
 --   9 cycles and released on a rising edge, and each output checked a
 --   hold time (1/10 of a clock period) after the edge that registers it.
 --
@@ -24,7 +24,7 @@
 --   -----
 --   test_xor_gate_truth_table
 --       Applies every input combination after reset and checks c_o.
---       This is the check performed by xor_gate_tb.vhd.
+--       This is the check the original xor_gate_tb.vhd performed.
 --   test_xor_gate_reset
 --       Holds reset with inputs that would drive c_o high, checks c_o
 --       stays low, then releases reset and checks c_o goes high.
@@ -53,7 +53,7 @@ from cocotb_tools.runner import get_runner
 # Constants
 # ---------------------------------------------------------------------------
 
-CLOCK_PERIOD_NS = 1000                   # 1 MHz, as the legacy testbench
+CLOCK_PERIOD_NS = 1000                   # 1 MHz, as the original VHDL testbench
 CLOCK_HOLD_NS   = CLOCK_PERIOD_NS // 10  # sample point after each rising edge
 RESET_CYCLES    = 9
 
