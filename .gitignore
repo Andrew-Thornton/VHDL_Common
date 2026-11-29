@@ -1,40 +1,21 @@
-
-#The following is at the top of the gitignore to ignore anything without an extension
-!*/
-!*.*
-
-*.png
-*.bak
-*.o
-*.cf
-*.vcd
-*.csv#
-*.ods#
-
-**/modelsim.ini
-**/vlog.opt
-
-#ignore some generated files
-logic/vsim.wlf
-**/work/*
-
-floating_point/vsim.wlf
-floating_point/work/*
-floating_point/wlft*
-
-#ignore ghdl executables
-logic/and_gate_tb
-logic/nand_gate_tb
-logic/nor_gate_tb
-logic/or_gate_tb
-logic/xor_gate_tb
-
-__pycache__
-
+# simulation and build output
 sim_build/
-
-.venv/
-
 results.xml
 *.result.xml
+*.vcd
+*.fst
+*.vcd.hier
+*.o
+*.cf
+__pycache__/
 
+# python virtual environment
+.venv/
+
+# testbench plots
+*.png
+
+# backups and LibreOffice lock files
+*.bak
+*.csv#
+*.ods#
