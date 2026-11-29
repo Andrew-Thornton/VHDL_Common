@@ -7,13 +7,19 @@
 -- 1.0  A. Thornton  2026-Nov-28  Testbench creation
 -------------------------------------------------------------------------------
 -- Description
---   cocotb testbench for the polyphase_decimator entity, a decimate-by-2
---   polyphase FIR with multipliers shared over CLOCKS_PER_INPUT clocks.
+--   cocotb testbench for the polyphase_decimator and
+--   polyphase_decimator_symmetrical entities, decimate-by-2 polyphase FIRs
+--   with multipliers shared over CLOCKS_PER_INPUT clocks. They have the same
+--   ports and give the same outputs, so the same tests check both;
+--   polyphase_decimator_symmetrical needs fewer multipliers and only accepts
+--   symmetric coefficients.
 --
---   The DUT is wrapped by polyphase_decimator_wrapper.vhd, which selects a
---   PG269 coefficient set (FIR1A, FIR2 or FIR3) from fir_filter_pkg with its
---   unity DC gain shift. The testbench parses the coefficients from
---   fir_filter_pkg.vhd, so the VHDL package is the only copy of them.
+--   The DUT is wrapped by polyphase_decimator_wrapper.vhd, which picks the
+--   entity (DUT_SELECT) and a coefficient set with its unity DC gain shift:
+--   a PG269 set (FIR1A, FIR2 or FIR3) from fir_filter_pkg, or
+--   FIR3_ASYMMETRIC, FIR3 with its first tap one higher. The testbench
+--   parses the coefficients from fir_filter_pkg.vhd, so the VHDL package is
+--   the only copy of them.
 --
 --   Every output is checked bit-exactly against polyphase_decimator_model,
 --   which filters at the full input rate and keeps every second output, so a
@@ -41,27 +47,33 @@
 --       Reset while the pipeline is busy and after an odd number of inputs,
 --       then checks a new stream starts cleanly on the even phase.
 --   test_multiplier_count
---       The DUT instantiates ceil(PRODUCTS / (2*CLOCKS_PER_INPUT))
---       multipliers, where PRODUCTS skips zero taps and shares one product
---       between equal mirrored taps. For the half-band sets that is about a
---       quarter of TAPS/CLOCKS_PER_INPUT.
+--       polyphase_decimator instantiates ceil(ceil(TAPS/2) /
+--       CLOCKS_PER_INPUT) multipliers. polyphase_decimator_symmetrical
+--       instantiates ceil(PRODUCTS / (2*CLOCKS_PER_INPUT)), where PRODUCTS
+--       counts the non-zero taps in the first half of the filter; for the
+--       half-band sets that is about a quarter as many. Both stay within
+--       ceil(TAPS/CLOCKS_PER_INPUT).
 --
 --   test_rfsoc_half_band_coefficients (pytest only, no simulator)
 --       Each PG269 set in fir_filter_pkg is a valid half-band filter, which
 --       catches a mistyped coefficient.
+--   test_symmetrical_rejects_asymmetric (pytest only)
+--       polyphase_decimator_symmetrical stops at elaboration when given
+--       FIR3_ASYMMETRIC, rather than giving wrong outputs.
 --
 --   Running
 --   -------
---   test_polyphase_decimator_runner (marked prod) is parametrised over every
---   coefficient set and CLOCKS_PER_INPUT in CLOCKS_PER_INPUT_VALUES. From the
---   repo root:
+--   test_polyphase_decimator_runner (marked prod) is parametrised over both
+--   entities, every coefficient set the entity accepts (FIR3_ASYMMETRIC for
+--   polyphase_decimator only) and CLOCKS_PER_INPUT in
+--   CLOCKS_PER_INPUT_VALUES. From the repo root:
 --
 --       pytest -m prod                         every testbench
 --       pytest tb/polyphase_decimator_tb       this testbench only
 --
 --   Each configuration builds and simulates in its own sim_build/<config>/
 --   directory, which also holds its wave.fst. Spectrum plots for review go
---   to plots/, named by configuration and test.
+--   to plots/, named by entity, configuration and test.
 -------------------------------------------------------------------------------
 """
 
@@ -83,10 +95,13 @@ from cocotb_tools.runner import get_runner
 
 from polyphase_decimator_model import (
     polyphase_decimator_model,
-    products,
     multipliers,
     slots,
     latency_clocks,
+    symmetrical_products,
+    symmetrical_multipliers,
+    symmetrical_slots,
+    symmetrical_latency_clocks,
     safe_amplitude,
 )
 
@@ -107,7 +122,12 @@ TONE_FREQS       = (0.01, 0.4)  # cycles per input sample: one passband, one sto
 TONE_SEED        = 11           # dither seed for the two tone test
 TIME_PLOT_INPUTS = 200          # input samples shown in the two tone time domain plot
 
-FILTERS                 = ["FIR1A", "FIR2", "FIR3"]
+PLAIN       = "polyphase_decimator"
+SYMMETRICAL = "polyphase_decimator_symmetrical"
+DUTS        = [PLAIN, SYMMETRICAL]
+
+FILTERS                 = ["FIR1A", "FIR2", "FIR3"]  # PG269 sets in fir_filter_pkg, all symmetric
+ASYMMETRIC              = "FIR3_ASYMMETRIC"          # FIR3 with h[0] one higher, built by the wrapper
 CLOCKS_PER_INPUT_VALUES = [1, 3, 4, 16]
 
 TB_DIR         = Path(__file__).resolve().parent
@@ -159,27 +179,49 @@ def read_coefficient_set(name):
     return coefficients, natural_constant("COEF_BITS"), natural_constant("GAIN_BITS")
 
 
+def read_filter(name):
+    """
+    Coefficients, coefficient bits and gain bits for a FILTER_SELECT name:
+    a PG269 set, or ASYMMETRIC, made as the wrapper makes it.
+    """
+    if name == ASYMMETRIC:
+        coefficients, coef_bits, gain_bits = read_coefficient_set("FIR3")
+        coefficients[0] += 1
+        return coefficients, coef_bits, gain_bits
+    return read_coefficient_set(name)
+
+
 class DecimatorConfig:
     """Configuration of the DUT: generics from the simulation, coefficients from the package."""
 
     def __init__(self, dut):
+        self.dut_select       = os.environ["DUT_SELECT"]
         self.filter_select    = os.environ["FILTER_SELECT"]
-        self.coefficients, _, self.shift_right_bits = read_coefficient_set(self.filter_select)
+        self.label            = f"{self.dut_select}, {self.filter_select}"
+        self.coefficients, _, self.shift_right_bits = read_filter(self.filter_select)
         self.taps             = len(self.coefficients)
         self.clocks_per_input = int(dut.CLOCKS_PER_INPUT.value)
         self.input_width      = int(dut.INPUT_DATA_WIDTH.value)
         self.output_width     = int(dut.OUTPUT_DATA_WIDTH.value)
 
-        self.products    = products(self.coefficients)
-        self.multipliers = multipliers(self.coefficients, self.clocks_per_input)
-        self.slots       = slots(self.coefficients, self.clocks_per_input)
-        self.latency     = latency_clocks(self.coefficients, self.clocks_per_input)
+        if self.dut_select == SYMMETRICAL:
+            self.products    = symmetrical_products(self.coefficients)
+            self.multipliers = symmetrical_multipliers(self.coefficients, self.clocks_per_input)
+            self.slots       = symmetrical_slots(self.coefficients, self.clocks_per_input)
+            self.latency     = symmetrical_latency_clocks(self.coefficients, self.clocks_per_input)
+            self.dut_handle  = dut.g_symmetrical.dut_i
+        else:
+            self.products    = self.taps  # every tap, zero or not
+            self.multipliers = multipliers(self.taps, self.clocks_per_input)
+            self.slots       = slots(self.taps, self.clocks_per_input)
+            self.latency     = latency_clocks(self.taps, self.clocks_per_input)
+            self.dut_handle  = dut.g_plain.dut_i
         self.amplitude   = safe_amplitude(self.coefficients, self.shift_right_bits,
                                           self.input_width, self.output_width)
 
     def log(self, dut):
         dut._log.info(
-            f"{self.filter_select}: TAPS={self.taps} CLOCKS_PER_INPUT={self.clocks_per_input} "
+            f"{self.label}: TAPS={self.taps} CLOCKS_PER_INPUT={self.clocks_per_input} "
             f"PRODUCTS={self.products} MULTIPLIERS={self.multipliers} SLOTS={self.slots} "
             f"latency={self.latency} SHIFT_RIGHT_BITS={self.shift_right_bits} "
             f"amplitude={self.amplitude}"
@@ -376,9 +418,9 @@ def style_axes(ax):
 
 
 def save_plot(dut, fig, config, name):
-    """Save fig to PLOT_DIR/<filter>_cpi<n>_<name>.png and close it."""
+    """Save fig to PLOT_DIR/<entity>_<filter>_cpi<n>_<name>.png and close it."""
     PLOT_DIR.mkdir(parents=True, exist_ok=True)
-    path = PLOT_DIR / f"{config.filter_select}_cpi{config.clocks_per_input}_{name}.png"
+    path = PLOT_DIR / f"{config.dut_select}_{config.filter_select}_cpi{config.clocks_per_input}_{name}.png"
     fig.tight_layout()
     fig.savefig(path, dpi=150)
     plt.close(fig)
@@ -388,7 +430,7 @@ def save_plot(dut, fig, config, name):
 def plot_noise_spectra(dut, config, samples, monitor, test_name):
     """
     Save the input and output spectra, and the output spectrum expected from
-    the coefficients, to PLOT_DIR/<filter>_cpi<n>_<test_name>_fft.png.
+    the coefficients, to PLOT_DIR/<entity>_<filter>_cpi<n>_<test_name>_fft.png.
     """
     outputs = [value for _, value in monitor.outputs]
     out_segment = FFT_SEGMENT_INPUTS // 2
@@ -406,7 +448,7 @@ def plot_noise_spectra(dut, config, samples, monitor, test_name):
 
     finish_spectrum_axes(ax, traces)
     ax.set_title(
-        f"{test_name.replace('_', ' ').capitalize()}: {config.filter_select}, "
+        f"{test_name.replace('_', ' ').capitalize()}: {config.label}, "
         f"CLOCKS_PER_INPUT={config.clocks_per_input}, "
         f"{len(samples)} inputs, {len(outputs)} outputs\n"
         f"{FFT_SEGMENT_INPUTS}-point input / {out_segment}-point output Hann FFTs, "
@@ -441,7 +483,7 @@ def alias_frequency(f):
 
 def plot_two_tone(dut, config, samples, ideal, amplitude, monitor):
     """
-    Save PLOT_DIR/<filter>_cpi<n>_two_tone.png with
+    Save PLOT_DIR/<entity>_<filter>_cpi<n>_two_tone.png with
       1. the input and output waveforms over TIME_PLOT_INPUTS input samples
       2. the input and output spectra, with the ideal output spectrum (the
          unrounded tones through the unquantised filter) dashed
@@ -473,7 +515,7 @@ def plot_two_tone(dut, config, samples, ideal, amplitude, monitor):
     ax_time.plot(out_index[in_view], outputs[in_view], color=COLOUR_OUTPUT, linewidth=2,
                  label="Output (data_o)")
     ax_time.set_title(
-        f"Two tones, {low:g} and {high:g} cycles/sample: {config.filter_select}, "
+        f"Two tones, {low:g} and {high:g} cycles/sample: {config.label}, "
         f"CLOCKS_PER_INPUT={config.clocks_per_input}\n"
         f"Time domain: the output lags by the filter's {group_delay:g} sample group delay",
         loc="left", fontsize=10,
@@ -647,11 +689,15 @@ async def test_reset_mid_stream(dut):
 
 @cocotb.test()
 async def test_multiplier_count(dut):
-    """The DUT shares ceil(PRODUCTS / (2*CLOCKS_PER_INPUT)) multipliers."""
+    """
+    polyphase_decimator shares ceil(ceil(TAPS/2) / CLOCKS_PER_INPUT)
+    multipliers, polyphase_decimator_symmetrical
+    ceil(PRODUCTS / (2*CLOCKS_PER_INPUT)).
+    """
     config = DecimatorConfig(dut)
     config.log(dut)
 
-    instantiated = len(dut.dut_i.mult_terms)
+    instantiated = len(config.dut_handle.mult_terms)
     assert instantiated == config.multipliers, (
         f"DUT has {instantiated} multipliers, expected {config.multipliers}"
     )
@@ -694,13 +740,13 @@ def test_rfsoc_half_band_coefficients(filter_select):
     assert np.abs(h).max() < 2 ** (coef_bits - 1), f"coefficients do not fit {coef_bits} bits"
 
 
-@pytest.mark.prod
-@pytest.mark.parametrize("clocks_per_input", CLOCKS_PER_INPUT_VALUES, ids=lambda c: f"cpi{c}")
-@pytest.mark.parametrize("filter_select", FILTERS)
-def test_polyphase_decimator_runner(filter_select, clocks_per_input):
-    """Build polyphase_decimator with NVC and run the cocotb tests in this module."""
+# every entity with every coefficient set it accepts
+RUNNER_CASES = [(dut, name) for dut in DUTS for name in FILTERS] + [(PLAIN, ASYMMETRIC)]
+
+
+def build(build_dir):
+    """Build both entities and the wrapper with NVC, returning the runner."""
     runner = get_runner("nvc")
-    build_dir = BUILD_DIR / f"{filter_select}_cpi{clocks_per_input}"
 
     runner.build(
         sources=[
@@ -708,6 +754,7 @@ def test_polyphase_decimator_runner(filter_select, clocks_per_input):
             SRC_DIR / "dsp" / "math_utils_pkg.vhd",
             SRC_DIR / "dsp" / "fir_filter_pkg.vhd",
             SRC_DIR / "dsp" / "polyphase_decimator.vhd",
+            SRC_DIR / "dsp" / "polyphase_decimator_symmetrical.vhd",
         ],
         hdl_library="vhdl_common",
         build_args=["--std=2008"],
@@ -720,15 +767,55 @@ def test_polyphase_decimator_runner(filter_select, clocks_per_input):
         build_args=["--std=2008"],
         build_dir=build_dir,
     )
+    return runner
+
+
+@pytest.mark.prod
+@pytest.mark.parametrize("clocks_per_input", CLOCKS_PER_INPUT_VALUES, ids=lambda c: f"cpi{c}")
+@pytest.mark.parametrize("dut_select, filter_select", RUNNER_CASES,
+                         ids=[f"{dut}-{name}" for dut, name in RUNNER_CASES])
+def test_polyphase_decimator_runner(dut_select, filter_select, clocks_per_input):
+    """Build the selected entity with NVC and run the cocotb tests in this module."""
+    build_dir = BUILD_DIR / f"{dut_select}_{filter_select}_cpi{clocks_per_input}"
+    runner = build(build_dir)
 
     runner.test(
         hdl_toplevel="polyphase_decimator_wrapper",
         test_module="polyphase_decimator_tb",
         test_dir=build_dir,
         parameters={
+            "DUT_SELECT": dut_select,
             "FILTER_SELECT": filter_select,
             "CLOCKS_PER_INPUT": clocks_per_input,
         },
-        extra_env={"FILTER_SELECT": filter_select},
+        extra_env={"DUT_SELECT": dut_select, "FILTER_SELECT": filter_select},
         test_args=["--wave=wave.fst"],
+    )
+
+
+@pytest.mark.prod
+def test_symmetrical_rejects_asymmetric():
+    """
+    polyphase_decimator_symmetrical shares each tap's product with its mirror
+    tap, so coefficients that are not symmetric would give wrong outputs.
+    Elaborating it with FIR3_ASYMMETRIC must stop with its assertion instead.
+    """
+    build_dir = BUILD_DIR / f"{SYMMETRICAL}_{ASYMMETRIC}_rejected"
+    runner = build(build_dir)
+    log_file = build_dir / "sim.log"
+
+    with pytest.raises(RuntimeError):
+        runner.test(
+            hdl_toplevel="polyphase_decimator_wrapper",
+            test_module="polyphase_decimator_tb",
+            testcase="test_multiplier_count",
+            test_dir=build_dir,
+            parameters={"DUT_SELECT": SYMMETRICAL, "FILTER_SELECT": ASYMMETRIC},
+            extra_env={"DUT_SELECT": SYMMETRICAL, "FILTER_SELECT": ASYMMETRIC},
+            log_file=log_file,
+        )
+
+    log = log_file.read_text()
+    assert "COEFFICIENTS are not symmetric, tap 0 is not equal to tap 14" in log, (
+        f"elaboration did not stop on the symmetry assertion:\n{log}"
     )

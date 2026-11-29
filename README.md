@@ -24,6 +24,7 @@ Current highlights:
 | | `fixed_to_floating` | Signed fixed point (`sfixed`) to single precision |
 | DSP | `fir_filter` | Transposed form FIR filter |
 | | `polyphase_decimator` | Decimate-by-2 polyphase FIR with time-shared multipliers |
+| | `polyphase_decimator_symmetrical` | `polyphase_decimator` for symmetric coefficients: mirrored taps share a multiply and zero taps are skipped |
 | | `dec_cic_filter` | CIC decimation filter, built from `integrator`, `raw_decimator` and `comb_filter` |
 | | `atan2_cordic` | Pipelined CORDIC atan2 |
 | | `complex_mult` | Four multiplier complex multiplier |

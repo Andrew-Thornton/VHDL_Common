@@ -50,6 +50,7 @@ TOPS = [
     ("dec_cic_filter", {}),
     ("fir_filter", {}),
     ("polyphase_decimator", {}),
+    ("polyphase_decimator_symmetrical", {}),
     ("atan2_cordic", {}),
     ("complex_mult", {}),
     pytest.param(
