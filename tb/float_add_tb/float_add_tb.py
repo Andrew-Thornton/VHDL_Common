@@ -3,347 +3,247 @@
 -- Author        : Andrew Thornton
 -- Standard      : cocotb / Python 3
 -------------------------------------------------------------------------------
--- Rev  Author       Date        Description
--- 1.0  A. Thornton  cocotb      Cross-matrix testbench for float_add
--------------------------------------------------------------------------------
 -- Description
---   cocotb testbench for the float_add entity.
+--   cocotb testbench for float_add, the IEEE-754 single precision adder.
 --
---   The DUT is a pipelined adder so every stimulus applied at cycle N
---   produces a result at cycle N+PIPELINE_DEPTH.
+--   Every result is compared bit-exactly against numpy float32 addition,
+--   which rounds to nearest even and keeps subnormals. The only deliberate
+--   difference is NaN: the DUT always returns the canonical quiet NaN
+--   0x7FC00000, so every expected NaN is replaced by that pattern.
 --
---   Strategy
---   --------
---   A representative set of IEEE-754 single-precision values is defined that
---   covers every interesting category:
+--   The DUT is fully pipelined, so the stimulus streams one (a, b) pair per
+--   clock and the result for a pair is read PIPELINE_DEPTH rising edges
+--   after the edge that sampled it.
 --
---       Normal positives  (several magnitudes)
---       Normal negatives
---       +/- Zero
---       +/- Infinity
---       NaN
---       Subnormal
---
---   Every (a, b) ordered pair in that set is applied back-to-back on
---   consecutive rising edges to keep the pipeline fully occupied.  Once all
---   stimuli have been driven the outputs are checked in the same order,
---   PIPELINE_DEPTH cycles after each input was applied.
---
---   Expected values are computed by Python's own IEEE-754 float arithmetic
---   (via numpy) so no hand-coded reference table is needed.
---
---   Tolerance
---   ---------
---   For normal results a 1-ULP tolerance is accepted to account for any
---   rounding difference between the DUT and Python.  Special-value results
---   (NaN, Inf, zero) are checked categorically rather than bit-exactly.
+--   Tests
+--     test_special_value_matrix : every ordered pair of zeros, subnormals,
+--                                 normals, tie cases, extremes, Inf and NaN
+--     test_random_*             : seeded random pairs aimed at uniform bits,
+--                                 close exponents, cancellation, the sticky
+--                                 boundary, subnormals and overflow
+--     test_reset                : output is zero in reset and the pipeline
+--                                 restarts cleanly
 -------------------------------------------------------------------------------
 """
 
-import math
 import itertools
+import random
 from pathlib import Path
+
 import numpy as np
 
 import pytest
 import cocotb
-from cocotb.clock    import Clock
-from cocotb.triggers import RisingEdge, ClockCycles, Timer
+from cocotb.clock import Clock
+from cocotb.triggers import ClockCycles, FallingEdge, ReadOnly, RisingEdge
 from cocotb_tools.runner import get_runner
 
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
 
-PIPELINE_DEPTH  = 5      # DUT latency in clock cycles
-ULP_TOLERANCE   = 1      # Acceptable difference in raw bit patterns for normals
+PIPELINE_DEPTH  = 5            # registers from a_i/b_i to c_o
 CLOCK_PERIOD_NS = 10
-CLOCK_HOLD_NS   = 1
+QUIET_NAN       = 0x7FC0_0000
+RANDOM_VECTORS  = 10_000       # per random test
 
-
-# ---------------------------------------------------------------------------
-# IEEE-754 helpers
-# ---------------------------------------------------------------------------
-
-def f2b(f: float) -> int:
-    """Python float → IEEE-754 single-precision bit pattern (uint32)."""
-    return int(np.frombuffer(np.float32(f).tobytes(), dtype=np.uint32)[0])
-
-
-def b2f(bits: int) -> float:
-    """IEEE-754 single-precision bit pattern (uint32) → Python float."""
-    return float(np.frombuffer(np.uint32(bits).tobytes(), dtype=np.float32)[0])
-
-
-def is_nan_bits(b: int) -> bool:
-    return ((b >> 23) & 0xFF) == 0xFF and (b & 0x7F_FFFF) != 0
-
-
-def is_inf_bits(b: int) -> bool:
-    return ((b >> 23) & 0xFF) == 0xFF and (b & 0x7F_FFFF) == 0
-
-
-def is_zero_bits(b: int) -> bool:
-    return (b & 0x7FFF_FFFF) == 0
-
-
-def category(b: int) -> str:
-    """Human-readable category for a bit pattern."""
-    if is_nan_bits(b):  return "NaN"
-    if is_inf_bits(b):  return f"{'+'if not(b>>31) else '-'}Inf"
-    if is_zero_bits(b): return f"{'+'if not(b>>31) else '-'}Zero"
-    return f"{b2f(b):.6g}"
-
-
-# ---------------------------------------------------------------------------
-# Stimulus set – one entry per interesting IEEE-754 category / magnitude
-# ---------------------------------------------------------------------------
-
-# Smallest positive subnormal
-_SUBNORM_POS = 0x0000_0001
-_SUBNORM_NEG = 0x8000_0001
-
-STIMULUS_BITS: list[int] = [
-    # Normal positives
-    f2b(1.0),
-    f2b(2.0),
-    f2b(0.5),
-    f2b(1234.5678),
-    f2b(1.17549435e-38),    # smallest normal positive
-    f2b(3.4028235e+38),     # largest normal positive (MAX_FLOAT)
-
-    # Normal negatives
-    f2b(-1.0),
-    f2b(-2.0),
-    f2b(-1234.5678),
-
-    # Zeros
-    f2b(+0.0),
-    f2b(-0.0),
-
-    # Infinities
-    0x7F80_0000,            # +Inf
-    0xFF80_0000,            # -Inf
-
-    # NaN (quiet)
-    0x7FC0_0000,
-
-    # Subnormals
-    _SUBNORM_POS,
-    _SUBNORM_NEG,
+# Zeros, subnormals, normals around 1.0 (including ties), extremes, Inf, NaN
+SPECIAL_BITS = [
+    0x0000_0000, 0x8000_0000,  # +0, -0
+    0x0000_0001, 0x8000_0001,  # smallest subnormal
+    0x007F_FFFF, 0x807F_FFFF,  # largest subnormal
+    0x0080_0000, 0x8080_0000,  # smallest normal
+    0x3F80_0000, 0xBF80_0000,  # 1.0
+    0x3F80_0001, 0xBF80_0001,  # 1.0 + 1 ulp
+    0x3F7F_FFFF,               # 1.0 - 1/2 ulp
+    0x3380_0000, 0xB380_0000,  # 2**-24, half an ulp of 1.0 (tie)
+    0x33C0_0000,               # 1.5 * 2**-24
+    0x4B00_0000,               # 2**23
+    0x449A_522B,               # 1234.5678
+    0x7F00_0000,               # 2**127
+    0x7F7F_FFFF, 0xFF7F_FFFF,  # largest normal
+    0x7F80_0000, 0xFF80_0000,  # +Inf, -Inf
+    0x7FC0_0000,               # quiet NaN
+    0x7F80_0001,               # signalling NaN
+    0xFFFF_FFFF,               # negative NaN with full payload
 ]
 
 # ---------------------------------------------------------------------------
-# Expected-result helper
+# Reference model
 # ---------------------------------------------------------------------------
 
-def expected_result(a_bits: int, b_bits: int):
-    """
-    Return (category_str, expected_bits_or_None).
+def expected_sum(a_bits, b_bits):
+    """Bit patterns of a + b in float32, with NaN made canonical."""
+    a = np.asarray(a_bits, dtype=np.uint32).view(np.float32)
+    b = np.asarray(b_bits, dtype=np.uint32).view(np.float32)
+    with np.errstate(all="ignore"):
+        result = a + b
+    bits = result.view(np.uint32).copy()
+    bits[np.isnan(result)] = QUIET_NAN
+    return bits
 
-    For special results only the category is meaningful; expected_bits is None.
-    For normal results expected_bits holds Python's rounded result.
-    """
-    a_nan  = is_nan_bits(a_bits)
-    b_nan  = is_nan_bits(b_bits)
-    a_inf  = is_inf_bits(a_bits)
-    b_inf  = is_inf_bits(b_bits)
-    a_zero = is_zero_bits(a_bits)
-    b_zero = is_zero_bits(b_bits)
 
-    # Any NaN in → NaN out
-    if a_nan or b_nan:
-        return "NaN", None
+def pack(sign, exponent, fraction):
+    return (sign << 31) | (exponent << 23) | fraction
 
-    # +Inf + (-Inf) or (-Inf) + (+Inf) → NaN
-    if a_inf and b_inf:
-        a_sign = (a_bits >> 31) & 1
-        b_sign = (b_bits >> 31) & 1
-        if a_sign != b_sign:
-            return "NaN", None
-        # Same-sign infinities → Inf
-        return "Inf", None
 
-    # One operand Inf, other finite → Inf
-    if a_inf or b_inf:
-        return "Inf", None
-
-    # Both zero → zero
-    if a_zero and b_zero:
-        return "Zero", None
-
-    # Normal / subnormal – use numpy float32 arithmetic
-    a_f = b2f(a_bits)
-    b_f = b2f(b_bits)
-
-    with np.errstate(over='ignore', invalid='ignore'):
-        r_f = a_f + b_f
-
-    if math.isinf(r_f):
-        return "Inf", None
-    if math.isnan(r_f):
-        return "NaN", None
-    if r_f == 0.0:
-        return "Zero", None
-
-    return "normal", f2b(r_f) 
-
+def describe(bits):
+    value = np.uint32(bits).view(np.float32)
+    return f"0x{bits:08X} ({value!r})"
 
 # ---------------------------------------------------------------------------
-# Initialisation coroutine
+# Driver and checker
 # ---------------------------------------------------------------------------
 
 async def initialise(dut):
-    """Start clock, assert synchronous reset, flush pipeline."""
-    dut._log.info("=== initialise: starting clock and reset ===")
-
+    """Start the clock and hold reset for a few cycles."""
     cocotb.start_soon(Clock(dut.clk_i, CLOCK_PERIOD_NS, unit="ns").start())
-
     dut.srst_i.value = 1
     dut.a_i.value    = 0
     dut.b_i.value    = 0
-
-    # Hold reset for several cycles
-    await ClockCycles(dut.clk_i, 8)
-
-    # De-assert on a rising edge, then wait for pipeline to drain
-    await RisingEdge(dut.clk_i)
+    await ClockCycles(dut.clk_i, 4)
+    await FallingEdge(dut.clk_i)
     dut.srst_i.value = 0
-    await ClockCycles(dut.clk_i, PIPELINE_DEPTH + 2)
-
-    dut._log.info("=== initialise: complete ===")
 
 
-async def matrix_inputter(dut):
-    pairs = list(itertools.product(STIMULUS_BITS, repeat=2))
-    n     = len(pairs)
-    for a_bits, b_bits in pairs:
-        dut.a_i.value = a_bits
-        dut.b_i.value = b_bits
+async def stream(dut, pairs):
+    """
+    Drive one pair per clock on the falling edge and sample c_o after every
+    rising edge. Returns the result for each pair, in order.
+    """
+    outputs = []
+    for i in range(len(pairs) + PIPELINE_DEPTH):
+        await FallingEdge(dut.clk_i)
+        a, b = pairs[i] if i < len(pairs) else (0, 0)
+        dut.a_i.value = int(a)
+        dut.b_i.value = int(b)
         await RisingEdge(dut.clk_i)
+        await ReadOnly()
+        outputs.append(int(dut.c_o.value))
+    # the pair sampled on edge i reaches c_o on edge i + PIPELINE_DEPTH - 1
+    return outputs[PIPELINE_DEPTH - 1 : PIPELINE_DEPTH - 1 + len(pairs)]
 
 
-# ---------------------------------------------------------------------------
-# Checker coroutine
-# ---------------------------------------------------------------------------
+async def check_pairs(dut, name, pairs):
+    """Stream the pairs through the DUT and require a bit-exact match."""
+    got      = await stream(dut, pairs)
+    expected = expected_sum([a for a, _ in pairs], [b for _, b in pairs])
 
-async def matrix_checker(dut):
-    pass_count  = 0
-    fail_count  = 0
-    skip_count  = 0     # reserved for any future categorically-skipped cases
-
-    pairs = list(itertools.product(STIMULUS_BITS, repeat=2))
-    n     = len(pairs)
-
-    for idx, (a_bits, b_bits) in enumerate(pairs):
-
-        result_bits = int(dut.c_o.value)
-        cat, exp_bits = expected_result(a_bits, b_bits)
-
-        label = (
-            f"[{idx+1:>4}/{n}] "
-            f"a={category(a_bits):>14}  "
-            f"b={category(b_bits):>14}  "
-        )
-
-        if cat == "NaN":
-            ok = is_nan_bits(result_bits)
-            verdict = "PASS" if ok else "FAIL"
-            dut._log.info(f"{label}expect NaN   got {category(result_bits)}  {verdict}")
-            if ok: pass_count  += 1
-            else:  fail_count  += 1; assert False, f"{label}expected NaN, got 0x{result_bits:08X}"
-
-        elif cat == "Inf":
-            ok = is_inf_bits(result_bits)
-            verdict = "PASS" if ok else "FAIL"
-            dut._log.info(f"{label}expect Inf   got {category(result_bits)}  {verdict}")
-            if ok: pass_count  += 1
-            else:  fail_count  += 1; assert False, f"{label}expected Inf, got 0x{result_bits:08X}"
-
-        elif cat == "Zero":
-            ok = is_zero_bits(result_bits)
-            verdict = "PASS" if ok else "FAIL"
-            dut._log.info(f"{label}expect Zero  got {category(result_bits)}  {verdict}")
-            if ok: pass_count  += 1
-            else:  fail_count  += 1; assert False, f"{label}expected Zero, got 0x{result_bits:08X}"
-
-        else:   # normal result – check within 1 ULP
-            diff = abs(result_bits - exp_bits)
-            ok   = diff <= ULP_TOLERANCE
-            verdict = "PASS" if ok else "FAIL"
-            dut._log.info(
-                f"{label}"
-                f"expect 0x{exp_bits:08X}({b2f(exp_bits):.6g})  "
-                f"got 0x{result_bits:08X}({b2f(result_bits):.6g})  "
-                f"Δ={diff}  {verdict}"
-            )
-            if ok: pass_count += 1
-            else:
-                fail_count += 1
-                assert False, (
-                    f"{label}MISMATCH  "
-                    f"expected 0x{exp_bits:08X} ({b2f(exp_bits)}), "
-                    f"got 0x{result_bits:08X} ({b2f(result_bits)}), "
-                    f"Δ={diff} ULP"
-                )
-
-        # Advance to the next output (unless this is the last one)
-        if idx < n - 1:
-            await RisingEdge(dut.clk_i)
-            await Timer(CLOCK_HOLD_NS, unit="ns")
-
-    return pass_count, fail_count, skip_count
-
+    failures = [
+        (a, b, g, int(e))
+        for (a, b), g, e in zip(pairs, got, expected)
+        if g != int(e)
+    ]
+    for a, b, g, e in failures[:10]:
+        dut._log.error(f"{describe(a)} + {describe(b)}: got {describe(g)}, expected {describe(e)}")
+    dut._log.info(f"{name}: {len(pairs) - len(failures)}/{len(pairs)} bit-exact")
+    assert not failures, f"{name}: {len(failures)} of {len(pairs)} results were not bit-exact"
 
 # ---------------------------------------------------------------------------
-# Main test
+# Tests
 # ---------------------------------------------------------------------------
 
 @cocotb.test()
-async def test_float_add_cross_matrix(dut):
-    """
-    Apply every ordered (a, b) pair from STIMULUS_BITS to the DUT
-    back-to-back, then verify each output PIPELINE_DEPTH cycles after
-    its corresponding input was driven.
-    """
+async def test_special_value_matrix(dut):
+    """Every ordered pair of SPECIAL_BITS."""
     await initialise(dut)
+    await check_pairs(dut, "special value matrix", list(itertools.product(SPECIAL_BITS, repeat=2)))
 
-    # Build the full ordered cross-product list
-    pairs = list(itertools.product(STIMULUS_BITS, repeat=2))
-    n     = len(pairs)
 
-    dut._log.info(
-        f"Cross-matrix: {len(STIMULUS_BITS)} values × {len(STIMULUS_BITS)} values "
-        f"= {n} test vectors"
-    )
+@cocotb.test()
+async def test_random_uniform_bits(dut):
+    """Uniformly random bit patterns, which hit every category of value."""
+    await initialise(dut)
+    rng = random.Random(1)
+    pairs = [(rng.getrandbits(32), rng.getrandbits(32)) for _ in range(RANDOM_VECTORS)]
+    await check_pairs(dut, "uniform bits", pairs)
 
-    # ------------------------------------------------------------------
-    # Phase 1 – drive all stimuli on consecutive rising edges
-    # ------------------------------------------------------------------
-    cocotb.start_soon(matrix_inputter(dut))
 
-    # ------------------------------------------------------------------
-    # Phase 2 – let the last transaction propagate through the pipeline
-    # ------------------------------------------------------------------
-    await ClockCycles(dut.clk_i, PIPELINE_DEPTH)
-    await Timer(CLOCK_HOLD_NS, unit="ns")
+@cocotb.test()
+async def test_random_close_exponents(dut):
+    """Exponents within 3 of each other, where most rounding happens."""
+    await initialise(dut)
+    rng = random.Random(2)
+    pairs = []
+    for _ in range(RANDOM_VECTORS):
+        exp_a = rng.randint(1, 254)
+        exp_b = min(254, max(1, exp_a + rng.randint(-3, 3)))
+        pairs.append((pack(rng.getrandbits(1), exp_a, rng.getrandbits(23)),
+                      pack(rng.getrandbits(1), exp_b, rng.getrandbits(23))))
+    await check_pairs(dut, "close exponents", pairs)
 
-    # ------------------------------------------------------------------
-    # Phase 3 – replay stimulus order, reading output one cycle per pair
-    # ------------------------------------------------------------------
-    checking_results_task = cocotb.start_soon(matrix_checker(dut))
 
-    pass_count, fail_count, skip_count = await checking_results_task
+@cocotb.test()
+async def test_random_cancellation(dut):
+    """Opposite signs and nearly equal magnitudes, so the sum loses leading bits."""
+    await initialise(dut)
+    rng = random.Random(3)
+    pairs = []
+    for _ in range(RANDOM_VECTORS):
+        sign  = rng.getrandbits(1)
+        exp_a = rng.randint(1, 254)
+        frac  = rng.getrandbits(23)
+        exp_b = min(254, max(1, exp_a + rng.randint(-1, 1)))
+        frac_b = frac ^ rng.getrandbits(rng.randint(1, 23))
+        pairs.append((pack(sign, exp_a, frac), pack(sign ^ 1, exp_b, frac_b)))
+    await check_pairs(dut, "cancellation", pairs)
 
-    # Drain pipeline before simulation ends
-    await ClockCycles(dut.clk_i, PIPELINE_DEPTH + 2)
 
-    dut._log.info(
-        f"=== Cross-matrix complete: {pass_count} PASS  "
-        f"{fail_count} FAIL  {skip_count} SKIP  "
-        f"(total {n}) ==="
-    )
+@cocotb.test()
+async def test_random_sticky_boundary(dut):
+    """Exponent differences of 22 to 30, where the smaller operand ends up in sticky."""
+    await initialise(dut)
+    rng = random.Random(4)
+    pairs = []
+    for _ in range(RANDOM_VECTORS):
+        exp_a = rng.randint(31, 254)
+        exp_b = exp_a - rng.randint(22, 30)
+        a = pack(rng.getrandbits(1), exp_a, rng.getrandbits(23))
+        b = pack(rng.getrandbits(1), exp_b, rng.getrandbits(23))
+        pairs.append((a, b) if rng.getrandbits(1) else (b, a))
+    await check_pairs(dut, "sticky boundary", pairs)
 
+
+@cocotb.test()
+async def test_random_subnormal(dut):
+    """Exponents 0 to 2, so subnormal inputs and outputs and the transitions between them."""
+    await initialise(dut)
+    rng = random.Random(5)
+    pairs = [(pack(rng.getrandbits(1), rng.randint(0, 2), rng.getrandbits(23)),
+              pack(rng.getrandbits(1), rng.randint(0, 2), rng.getrandbits(23)))
+             for _ in range(RANDOM_VECTORS)]
+    await check_pairs(dut, "subnormal", pairs)
+
+
+@cocotb.test()
+async def test_random_overflow(dut):
+    """Large exponents with equal signs, so many sums round up to infinity."""
+    await initialise(dut)
+    rng = random.Random(6)
+    pairs = []
+    for _ in range(RANDOM_VECTORS):
+        sign = rng.getrandbits(1)
+        pairs.append((pack(sign, rng.randint(250, 254), rng.getrandbits(23)),
+                      pack(sign, rng.randint(250, 254), rng.getrandbits(23))))
+    await check_pairs(dut, "overflow", pairs)
+
+
+@cocotb.test()
+async def test_reset(dut):
+    """c_o is zero while srst_i is high, and the pipeline restarts cleanly."""
+    await initialise(dut)
+    await check_pairs(dut, "before reset", [(0x3F80_0000, 0x3F80_0000)] * 8)
+
+    await FallingEdge(dut.clk_i)
+    dut.srst_i.value = 1
+    for _ in range(PIPELINE_DEPTH + 2):
+        await RisingEdge(dut.clk_i)
+        await ReadOnly()
+        assert int(dut.c_o.value) == 0, f"c_o was 0x{int(dut.c_o.value):08X} in reset"
+    await FallingEdge(dut.clk_i)
+    dut.srst_i.value = 0
+
+    await check_pairs(dut, "after reset", [(0x3F80_0000, 0x4000_0000), (0xC000_0000, 0x3F80_0000)])
 
 # ---------------------------------------------------------------------------
 # pytest runner
